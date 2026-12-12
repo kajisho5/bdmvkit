@@ -84,6 +84,7 @@ class Menu:
     seconds: float = None        # its clip's length (default: 1, or the video's or music's)
     music: str = None            # sound file played with it
     loop_point: float = None     # where it plays again from (seconds), with motion or music
+    still: bool = False          # a video or music played once, its last picture held
 
 
 def _check_streams(n, title):
@@ -156,14 +157,18 @@ class Disc:
         self.playlists.append(program.Playlist(playlist_id, out, order, end))
 
     def add_menu(self, menu_id, background, buttons, fps=(24000, 1001), default=None, loop=None,
-                 end=None, prohibit=(), seconds=None, music=None, loop_point=None):
+                 end=None, prohibit=(), seconds=None, music=None, loop_point=None,
+                 still=False):
         """Add a menu: `background` a picture or a video, `buttons`
         MenuButtons, `music` a sound file. The menu's clip (`seconds` long:
         by default 1, or as long as the video, else the music) is made when
         the disc is written (ffmpeg). A still menu holds its last picture;
         one with a video or music plays again, from `loop_point` (seconds)
         the second time round. With `loop`, it does so `loop` times (a
-        still one holds its picture for its length each time), then `end`."""
+        still one holds its picture for its length each time), then `end`.
+        With `still`, a menu with a video or music plays once and holds
+        its last picture, its buttons working, instead of playing again (its
+        play item's still mode: infinite, or its length with `loop`)."""
         if tuple(fps) not in FORMATS:
             raise BdmvError(f"{fps[0]}/{fps[1]} fps has no Blu-ray format")
         if any(m.id == menu_id for m in self.menus):
@@ -172,8 +177,11 @@ class Disc:
             raise BdmvError(f"menu {menu_id!r} needs at least one button")
         if loop_point is not None and loop_point < 0:
             raise BdmvError(f"menu {menu_id!r}: loop point {loop_point} before the start")
+        if still and loop_point is not None:
+            raise BdmvError(f"menu {menu_id!r}: a still menu does not play again, "
+                            "so it has no loop point")
         self.menus.append(Menu(menu_id, background, list(buttons), tuple(fps), default, loop,
-                               end, list(prohibit), seconds, music, loop_point))
+                               end, list(prohibit), seconds, music, loop_point, bool(still)))
 
     def add_popup(self, title, buttons, default=None):
         """Give title `title` (its number) a pop-up menu: `buttons`
@@ -206,7 +214,7 @@ class Disc:
                 popup_buttons=[_button(b) for b in self.popups.get(n, ((), None))[0]]))
         menus = []
         for m in self.menus:
-            still = not (m.music or (probe and _motion(m)))
+            still = m.still or not (m.music or (probe and _motion(m)))
             menus.append(program.Menu(
                 m.id, None, [_button(b) for b in m.buttons], fps=m.fps, default=m.default,
                 still=still,

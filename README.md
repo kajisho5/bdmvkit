@@ -18,7 +18,7 @@ only to encode.
 
 日本語の説明は [README.ja.md](README.ja.md) にあります。
 
-**Status: 0.8.** Titles with chapters, sound and subtitle tracks;
+**Status: 0.9.** Titles with chapters, sound and subtitle tracks;
 playlists (in order, at random or shuffled) and play all; menus whose
 buttons start titles, chapters, playlists and other menus, switch sound and
 subtitle tracks, or open a menu on a chosen button; loop counts, end-action
@@ -26,7 +26,8 @@ overrides, link transitions, remote keys a title turns off, and 720p. This
 navigation is the one [oncemore](https://github.com/kajisho5/oncemore)
 writes, byte for byte. 0.4 adds pop-up menus over a playing title, 0.5
 menus with motion or music, 0.6 button streams for 720p menus, 0.7 DTS-HD
-sound tracks, 0.8 bit-rate plans for proceedings discs.
+sound tracks, 0.8 bit-rate plans for proceedings discs, 0.9 menus with a
+video or music that play once and hold their last picture.
 
 ## Why
 
@@ -137,6 +138,25 @@ says:
 ```python
 disc.add_menu("main", "loop.mp4", buttons, music="theme.wav", loop_point=2.0)
 ```
+
+With `still=True` such a menu plays once and holds its last picture, its
+buttons working, until the viewer presses one (its play item's still mode
+is infinite; with `loop` it holds for the menu's length each time, then
+goes on to `end`; in `disc.json`, `"still": true`). A still menu has no
+loop point. A menu of a picture
+alone is held anyway, with or without `still`.
+
+```python
+disc.add_menu("main", "intro.mp4", buttons, music="theme.wav", still=True)
+```
+
+There is no Return (Back) key setting. A DVD menu can name the menu that
+key goes to; HDMV has nothing a disc can set for it. The remote keys a
+Blu-ray title or menu can turn off (the UO mask table of a playlist, a play
+item or a menu page) have no Return among them, and neither have the keys
+libbluray takes from a player (`bd_vk_key_e` in its `keys.h`: the number
+keys, Top Menu, Pop-up, the arrows, Enter and the colour keys). A menu
+can have a button that goes back (`action="menu:main"`).
 
 A title can have a pop-up menu: buttons over its picture, opened with the
 remote's Pop-up Menu key. Their pictures are placed on the 1920 x 1080 frame
@@ -255,6 +275,9 @@ The tests encode real clips, write a disc, and read it back with
   by itself;
 * that a menu with a video and music plays again from its loop point, and
   that one with a loop count goes on by itself after playing that often;
+* that a still menu with a video and music plays once, holds, and its
+  buttons start the titles; and that a disc that does not use `still`
+  gets the navigation files 0.8.0 wrote, byte for byte;
 * that a pop-up menu opens over a playing title with the Pop-up Menu key and
   its buttons start another title or a chapter;
 * the commands every kind of action, title, playlist and menu turns into.
