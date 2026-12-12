@@ -19,5 +19,5 @@ from .disc import Disc, MenuButton
 from .errors import BdmvError
 from .plan import plan_disc
 
-__version__ = "0.8.0"
+__version__ = "0.9.0"
 __all__ = ["Disc", "MenuButton", "BdmvError", "plan_disc"]

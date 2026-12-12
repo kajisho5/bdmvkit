@@ -123,7 +123,7 @@ def main(argv=None):
                           fps=_fps(m.get("fps", "24000/1001")), default=m.get("default"),
                           loop=m.get("loop"), end=m.get("end"), prohibit=m.get("prohibit", []),
                           seconds=m.get("seconds"), music=file(m.get("music")),
-                          loop_point=m.get("loop_point"))
+                          loop_point=m.get("loop_point"), still=bool(m.get("still")))
         res = disc.write(args.out, play_all=spec.get("play_all", True), fast=args.fast)
     except (BdmvError, OSError, KeyError, ValueError) as e:
         print(f"bdmvkit: {getattr(e, 'message', e)}", file=sys.stderr)
