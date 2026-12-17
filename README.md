@@ -18,7 +18,7 @@ only to encode.
 
 日本語の説明は [README.ja.md](README.ja.md) にあります。
 
-**Status: 0.9.** Titles with chapters, sound and subtitle tracks;
+**Status: 0.10.** Titles with chapters, sound and subtitle tracks;
 playlists (in order, at random or shuffled) and play all; menus whose
 buttons start titles, chapters, playlists and other menus, switch sound and
 subtitle tracks, or open a menu on a chosen button; loop counts, end-action
@@ -27,7 +27,8 @@ navigation is the one [oncemore](https://github.com/kajisho5/oncemore)
 writes, byte for byte. 0.4 adds pop-up menus over a playing title, 0.5
 menus with motion or music, 0.6 button streams for 720p menus, 0.7 DTS-HD
 sound tracks, 0.8 bit-rate plans for proceedings discs, 0.9 menus with a
-video or music that play once and hold their last picture.
+video or music that play once and hold their last picture, 0.10 tracks of
+forced subtitles.
 
 ## Why
 
@@ -239,6 +240,13 @@ How the disc is laid out:
   Audio (a DTS-HD track above 48 kHz is marked as such over its 48 kHz core).
 * Subtitles are PGS streams muxed into the clip. `pgs.write_sup` makes them
   from pictures, and `encode_clip(..., sups=[...])` muxes them in.
+  `pgs.write_sup(..., forced=True)` makes a track of forced subtitles: each
+  composition object carries the forced flag (0x40; ffmpeg's PGS decoder
+  reads the same bit, and its `forced_subs_only` option draws them alone),
+  so a player shows them with subtitles off. `add_title(...,
+  forced_subtitle=n)` names that track: when no track is the default, the
+  title starts with it selected and not shown (Set Stream with the PG
+  stream valid and the display flag off).
 * First play and the Top Menu key open the first menu, or start title 1
   when there is none (`Disc(first_play=..., title_key=...)` choose).
 * Each title, playlist, play all and menu is a Blu-ray title, in that
@@ -267,6 +275,9 @@ The tests encode real clips, write a disc, and read it back with
 * the titles and their lengths;
 * the chapter positions;
 * the video, audio and subtitle streams and their languages;
+* that a title with a track of forced subtitles starts with it selected and
+  subtitles off, and that ffmpeg draws only the forced subtitles when asked
+  for those alone;
 * that running the disc from first play reaches the titles and chapters in
   order;
 * that a menu's buttons, chosen and pressed with the remote's keys, start

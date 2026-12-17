@@ -64,6 +64,8 @@ class Audio:
 class Subtitle:
     lang: str = "und"            # ISO 639-2
     default: bool = False        # shown when its title starts (else: subtitles off)
+    forced: bool = False         # forced subtitles: selected, not shown, when its title
+                                 # starts and no track is the default (pgs.write_sup forced)
 
 
 @dataclasses.dataclass

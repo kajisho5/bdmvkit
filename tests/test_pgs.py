@@ -95,6 +95,22 @@ class TestPgs(unittest.TestCase):
                          bytes([0x51, 0xC0, 0, 0x01, 0, 0, 0xC0, 0x02, 0, 0, 0, 0]))
         self.assertEqual(hdmv.set_subtitles(0)[4:8], bytes(4))   # none shown
 
+    def test_forced_stream_selected_not_shown(self):
+        # PG stream 2 valid (0x8000), not shown (no 0x4000): its forced
+        # subtitles alone appear
+        self.assertEqual(hdmv.set_subtitles(2, shown=False)[4:8], bytes([0, 0, 0x80, 0x02]))
+
+    def test_forced_flag(self):
+        W, H = 1920, 1080
+        pic = pgs.indexed(frame(W, H, {(900, 1000): (255, 255)}), W, H)
+        pal = pgs.palette("#FFFFFF", "#000000")
+        data = pgs.display_set(0, (W, H), 1, pic, pal, forced=True)
+        # the composition object's flags byte: 0x40 forced (0x80 would be cropped)
+        self.assertEqual(data[13 + 11 + 3], 0x40)
+        self.assertEqual(pgs.forced_flags(data), [True])
+        self.assertEqual(pgs.forced_flags(pgs.display_set(0, (W, H), 1, pic, pal)), [False])
+        self.assertEqual(pgs.decode(data), pgs.decode(pgs.display_set(0, (W, H), 1, pic, pal)))
+
 
 if __name__ == "__main__":
     unittest.main()

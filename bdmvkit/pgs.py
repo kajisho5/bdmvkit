@@ -9,7 +9,12 @@ cue's own fill and outline colours. A picture cue keeps its own colours
 
 A cue becomes a display set at its start (presentation composition, window,
 palette and the run-length coded object) and an empty composition at its
-end, which clears it. The stream begins with an empty composition at time 0
+end, which clears it. A forced cue's composition object carries the
+forced flag (0x40 of its flags byte; 0x80 is "cropped"): a player shows it
+even with subtitles off, as long as its stream is the one selected. The two
+bits are as ffmpeg's PGS decoder reads them (ffmpeg-devel, "Implement Bluray
+subtitle forcing", January 2012; its forced_subs_only option keeps only
+these); a forced stream is checked with that option. The stream begins with an empty composition at time 0
 so that ffmpeg, which starts every input at 0, keeps the cue times.
 """
 
@@ -143,18 +148,22 @@ def _segment(kind, pts, data):
     return b"PG" + struct.pack(">IIBH", pts & 0xFFFFFFFF, 0, kind, len(data)) + data
 
 
-def _pcs(size, number, state, objects):
+FORCED = 0x40                   # a composition object's flags: shown with subtitles off
+
+
+def _pcs(size, number, state, objects, forced=False):
     W, H = size
     data = struct.pack(">HHBHBBBB", W, H, 0x10, number & 0xFFFF, state, 0, 0, len(objects))
     for x, y in objects:
-        data += struct.pack(">HBBHH", 0, 0, 0, x, y)
+        data += struct.pack(">HBBHH", 0, 0, FORCED if forced else 0, x, y)
     return data
 
 
-def display_set(pts, size, number, pic, entries):
-    """Show `pic` (index bytes, w, h, x, y) from pts (90 kHz)."""
+def display_set(pts, size, number, pic, entries, forced=False):
+    """Show `pic` (index bytes, w, h, x, y) from pts (90 kHz); `forced`:
+    even with subtitles off."""
     idx, w, h, x, y = pic
-    out = _segment(PCS, pts, _pcs(size, number, EPOCH_START, [(x, y)]))
+    out = _segment(PCS, pts, _pcs(size, number, EPOCH_START, [(x, y)], forced))
     out += _segment(WDS, pts, struct.pack(">BBHHHH", 1, 0, x, y, w, h))
     out += _segment(PDS, pts, bytes([0, 0]) + b"".join(bytes(e) for e in entries))
     coded = rle(idx, w, h)
@@ -190,20 +199,35 @@ def timeline(cues):
     return out
 
 
-def write_sup(path, pictures, size):
-    """pictures: [(start s, end s, pic or None, palette entries)]."""
+def write_sup(path, pictures, size, forced=False):
+    """pictures: [(start s, end s, pic or None, palette entries)]; `forced`:
+    every picture is shown even with subtitles off (a stream of forced
+    subtitles)."""
     data = clear_set(0, size, 0, None)
     n = 1
     for start, end, pic, entries in pictures:
         if pic is None:
             continue
         a, b = round(start * 90000), round(end * 90000)
-        data += display_set(a, size, n, pic, entries)
+        data += display_set(a, size, n, pic, entries, forced)
         data += clear_set(b, size, n + 1, (pic[3], pic[4], pic[1], pic[2]))
         n += 2
     with open(path, "wb") as f:
         f.write(data)
     return path
+
+
+def forced_flags(data):
+    """The forced flag of each composition object of a .sup, in order. For
+    tests and checks."""
+    out, pos = [], 0
+    while pos < len(data):
+        _, _, kind, size = struct.unpack(">IIBH", data[pos + 2:pos + 13])
+        body = data[pos + 13:pos + 13 + size]
+        pos += 13 + size
+        if kind == PCS:
+            out += [bool(body[14 + 8 * i] & FORCED) for i in range(body[10])]
+    return out
 
 
 def decode(data):
