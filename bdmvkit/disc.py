@@ -53,6 +53,7 @@ class Title:
     default_audio: int = None    # the sound track the disc starts with (1-based)
     default_subtitle: int = None  # the subtitle track shown when it starts (None: off)
     prohibit: list = dataclasses.field(default_factory=list)           # uops.KEYS names
+    forced_subtitle: int = None  # the track of forced subtitles (pgs.write_sup forced)
 
 
 @dataclasses.dataclass
@@ -113,7 +114,7 @@ class Disc:
 
     def add_title(self, clip, fps=(24000, 1001), chapters=(0.0,), audio=(("ac3", 2, "und"),),
                   subtitles=(), end=None, default_audio=None, default_subtitle=None,
-                  prohibit=()):
+                  prohibit=(), forced_subtitle=None):
         """Add a title; returns its number (1-based), its id in actions
         ("title:2"). audio: (codec, channels, language[, rate]) per track,
         codec "ac3", "lpcm", "dts", "dtshd" (DTS-HD High Resolution) or
@@ -122,7 +123,10 @@ class Disc:
         for LPCM and DTS-HD. end: the action when it ends (default: the next title
         with play_all). default_audio: the sound track the disc starts with;
         default_subtitle: the subtitle track shown from its start (else
-        none); prohibit: remote keys it does not allow (uops.KEYS)."""
+        none); prohibit: remote keys it does not allow (uops.KEYS);
+        forced_subtitle: the track of forced subtitles (written with
+        pgs.write_sup(..., forced=True)), selected and not shown as the title
+        starts when no track is the default, so that they appear."""
         if tuple(fps) not in FORMATS:
             raise BdmvError(f"{fps[0]}/{fps[1]} fps has no Blu-ray format")
         for codec, _, _, *rate in audio:
@@ -133,12 +137,13 @@ class Disc:
         if not audio:
             raise BdmvError("a title needs at least one audio track")
         for name, k, n in (("default_audio", default_audio, len(audio)),
-                           ("default_subtitle", default_subtitle, len(subtitles))):
+                           ("default_subtitle", default_subtitle, len(subtitles)),
+                           ("forced_subtitle", forced_subtitle, len(subtitles))):
             if k is not None and not 1 <= k <= n:
                 raise BdmvError(f"{name} {k}: the title has {n} such tracks")
         self.titles.append(Title(clip, tuple(fps), list(chapters) or [0.0], list(audio),
                                  list(subtitles), end, default_audio, default_subtitle,
-                                 list(prohibit)))
+                                 list(prohibit), forced_subtitle))
         return len(self.titles)
 
     def add_playlist(self, playlist_id, items, order="sequential", end=None):
@@ -208,7 +213,7 @@ class Disc:
                 str(n), t.clip, t.fps, list(t.chapters),
                 [program.Audio(CODECS[c], ch, _lang(lang), k == t.default_audio, *rate)
                  for k, (c, ch, lang, *rate) in enumerate(t.audio, 1)],
-                [program.Subtitle(_lang(lang), k == t.default_subtitle)
+                [program.Subtitle(_lang(lang), k == t.default_subtitle, k == t.forced_subtitle)
                  for k, lang in enumerate(t.subtitles, 1)], end, list(t.prohibit),
                 popup=n in self.popups,
                 popup_buttons=[_button(b) for b in self.popups.get(n, ((), None))[0]]))

@@ -51,11 +51,15 @@ def play_pl(playlist):
     return _cmd(0x22, 0x80, playlist)
 
 
-def set_subtitles(number):
-    """Set Stream: subtitle (PG) track `number` shown, or 0 = none shown."""
+def set_subtitles(number, shown=True):
+    """Set Stream: subtitle (PG) track `number` shown, or 0 = none shown;
+    with shown=False, track `number` selected but not shown (its forced
+    subtitles alone appear)."""
     # Set group, SetSystem sub-group, two immediate operands, option 1 (Set Stream);
     # the first operand: PG stream number valid (0x8000), shown (0x4000)
-    return _cmd(0x51, 0xC0, 0xC000 | number if number else 0, 0, 0x01)
+    if not number:
+        return _cmd(0x51, 0xC0, 0, 0, 0x01)
+    return _cmd(0x51, 0xC0, (0xC000 if shown else 0x8000) | number, 0, 0x01)
 
 
 def jump_title(title):

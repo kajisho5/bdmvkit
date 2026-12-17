@@ -197,15 +197,20 @@ class Navigation:
         return menu_id in self.program.entry_buttons
 
     def _start(self, title):
-        """Subtitles as the title starts: its default track, or none; unless
-        the link that started it chose them (a button with `subtitle`)."""
+        """Subtitles as the title starts: its default track, or none (with
+        a forced track, that one selected and not shown, so that its forced
+        subtitles appear); unless the link that started it chose them (a
+        button with `subtitle`)."""
         keep = [move(STREAMS_REG, 0)] if self.stream_links else []
         if not title.subtitles:
             return keep
         on = next((k for k, sub in enumerate(title.subtitles, 1) if sub.default), 0)
+        forced = next((k for k, sub in enumerate(title.subtitles, 1)
+                       if getattr(sub, "forced", False)), 0)
+        cmd = set_subtitles(on) if on or not forced else set_subtitles(forced, shown=False)
         if keep:
-            return [if_equal(STREAMS_REG, 0), set_subtitles(on)] + keep
-        return [set_subtitles(on)]
+            return [if_equal(STREAMS_REG, 0), cmd] + keep
+        return [cmd]
 
     def _picked(self, pl, numbers, base):
         """Commands playing a random or shuffled playlist's items, each its

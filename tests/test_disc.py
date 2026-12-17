@@ -40,7 +40,7 @@ def source(path, seconds, tone=True):
     return path
 
 
-def subtitle_sup(path, start, end):
+def subtitle_sup(path, start, end, forced=False):
     """A PGS stream with one subtitle: a white box with a black edge."""
     W, H = 1920, 1080
     rgba = bytearray(W * H * 4)
@@ -50,7 +50,22 @@ def subtitle_sup(path, start, end):
             rgba[4 * (y * W + x):4 * (y * W + x) + 4] = bytes([0, 0, 0, 255] if edge
                                                               else [255, 255, 255, 255])
     pic = pgs.indexed(bytes(rgba), W, H)
-    return pgs.write_sup(path, [(start, end, pic, pgs.palette("#FFFFFF", "#000000"))], (W, H))
+    return pgs.write_sup(path, [(start, end, pic, pgs.palette("#FFFFFF", "#000000"))], (W, H),
+                         forced=forced)
+
+
+def shown_frames(sup, forced_only):
+    """The frames of 4 s (25 a second) on which ffmpeg's PGS decoder draws
+    the box of subtitle_sup; with forced_only, its forced_subs_only option
+    (only the forced objects drawn)."""
+    out = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-v", "error", "-f", "lavfi", "-i", "color=black:s=1920x1080:r=25:d=4",
+         "-forced_subs_only", "1" if forced_only else "0", "-i", sup, "-filter_complex",
+         "[0:v][1:s]overlay,crop=300:40:810:910,signalstats,"
+         "metadata=print:key=lavfi.signalstats.YAVG:file=-", "-an", "-f", "null", "-"],
+        capture_output=True, text=True, check=True).stdout
+    return sum(1 for line in out.splitlines()
+               if line.startswith("lavfi.signalstats.YAVG=") and float(line.split("=")[1]) > 128)
 
 
 @unittest.skipUnless(ENCODE_OK, "needs ffmpeg with libx264")
@@ -113,6 +128,56 @@ class TestDisc(unittest.TestCase):
         disc = Disc()
         disc.add_title(os.path.join(self.out, "BDMV", "STREAM", "00002.m2ts"), fps=(25, 1))
         self.assertEqual(disc.write(out, play_all=False)["titles"], 1)
+
+
+@unittest.skipUnless(ENCODE_OK, "needs ffmpeg with libx264")
+class TestForcedSubtitles(unittest.TestCase):
+    """A track of forced subtitles: its objects carry the forced flag, and
+    the title starts with it selected and not shown."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="bdmvkit-forced-")
+        cls.plain = subtitle_sup(os.path.join(cls.tmp, "plain.sup"), 1.0, 2.0)
+        cls.forced = subtitle_sup(os.path.join(cls.tmp, "forced.sup"), 1.0, 2.0, forced=True)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_forced_alone_drawn_by_ffmpeg(self):
+        # ffmpeg draws both; asked for forced subtitles only, the forced one
+        self.assertGreater(shown_frames(self.plain, False), 20)
+        self.assertGreater(shown_frames(self.forced, False), 20)
+        self.assertEqual(shown_frames(self.plain, True), 0)
+        self.assertGreater(shown_frames(self.forced, True), 20)
+
+    def test_refused_out_of_range(self):
+        with self.assertRaises(BdmvError):
+            Disc().add_title("x.m2ts", subtitles=["en"], forced_subtitle=2)
+
+    @unittest.skipUnless(LIBBLURAY, "needs libbluray")
+    def test_title_starts_with_the_forced_track_selected(self):
+        a = encode_clip(source(os.path.join(self.tmp, "a.mp4"), 3), os.path.join(self.tmp, "a.m2ts"),
+                        fast=True, sups=[self.plain, self.forced])
+        results = {}
+        for name, kw in (("forced", {"forced_subtitle": 2}), ("none", {}),
+                         ("both", {"forced_subtitle": 2, "default_subtitle": 1})):
+            disc = Disc()
+            disc.add_title(a, audio=[("ac3", 2, "en")], subtitles=["en", "en"], **kw)
+            out = os.path.join(self.tmp, name)
+            disc.write(out)
+            with bluray_sim.Disc(LIBBLURAY, out) as d:
+                events = d.play()
+            start = events.index(("title", 1))
+            results[name] = [e for e in events[start:] if e[0] in ("subtitle_stream", "subtitles_shown")]
+        # the forced track (2) selected, subtitles off
+        self.assertIn(("subtitle_stream", 2), results["forced"])
+        self.assertNotIn(("subtitles_shown", 1), results["forced"])
+        # without one, as before: no stream chosen; a default track wins
+        self.assertNotIn(("subtitle_stream", 2), results["none"])
+        self.assertIn(("subtitle_stream", 1), results["both"])
+        self.assertIn(("subtitles_shown", 1), results["both"])
 
 
 @unittest.skipUnless(ENCODE_OK, "needs ffmpeg with libx264")
