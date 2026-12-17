@@ -24,7 +24,7 @@ Actions are strings:
 import dataclasses
 
 from .errors import BdmvError
-from .formats import rate_code
+from .formats import MAX_AUDIO_TRACKS, rate_code
 from .uops import KEYS
 
 
@@ -198,7 +198,8 @@ class Program:
 
     def check(self):
         """BdmvError for what cannot be written: no titles, ids used twice,
-        actions that lead nowhere, unknown keys."""
+        actions that lead nowhere, more sound tracks than a title can have,
+        unknown keys."""
         if not self.titles:
             raise BdmvError("a disc needs at least one title")
         for kind, things in (("title", self.titles), ("menu", self.menus),
@@ -229,6 +230,9 @@ class Program:
                 if it.title not in titles:
                     raise BdmvError(f"playlist {p.id!r}: no title {it.title!r}")
         for t in self.titles:
+            if len(t.audio) > MAX_AUDIO_TRACKS:
+                raise BdmvError(f"title {t.id!r} has {len(t.audio)} sound tracks; a Blu-ray "
+                                f"title has at most {MAX_AUDIO_TRACKS}")
             for k, a in enumerate(t.audio, 1):
                 try:
                     rate_code(a.coding, a.rate)

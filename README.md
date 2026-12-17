@@ -18,7 +18,7 @@ only to encode.
 
 日本語の説明は [README.ja.md](README.ja.md) にあります。
 
-**Status: 0.10.** Titles with chapters, sound and subtitle tracks;
+**Status: 0.11.** Titles with chapters, sound and subtitle tracks;
 playlists (in order, at random or shuffled) and play all; menus whose
 buttons start titles, chapters, playlists and other menus, switch sound and
 subtitle tracks, or open a menu on a chosen button; loop counts, end-action
@@ -28,7 +28,7 @@ writes, byte for byte. 0.4 adds pop-up menus over a playing title, 0.5
 menus with motion or music, 0.6 button streams for 720p menus, 0.7 DTS-HD
 sound tracks, 0.8 bit-rate plans for proceedings discs, 0.9 menus with a
 video or music that play once and hold their last picture, 0.10 tracks of
-forced subtitles.
+forced subtitles, 0.11 titles with up to 32 sound tracks.
 
 ## Why
 
@@ -238,6 +238,11 @@ How the disc is laid out:
   `encode_clip` makes 1080 clips.
 * Sound is AC-3, LPCM, DTS, DTS-HD High Resolution Audio or DTS-HD Master
   Audio (a DTS-HD track above 48 kHz is marked as such over its 48 kHz core).
+  A title has up to 32 sound tracks, the format's limit (a player numbers
+  the one playing 1 to 32). With many tracks (more than about 13 sound
+  tracks, or a few sound tracks and 16 or more subtitle tracks) the clip's
+  program map table runs over several packets; bdmvkit reads and retypes it
+  whole (0.10 read only its first packet).
 * Subtitles are PGS streams muxed into the clip. `pgs.write_sup` makes them
   from pictures, and `encode_clip(..., sups=[...])` muxes them in.
   `pgs.write_sup(..., forced=True)` makes a track of forced subtitles: each
@@ -274,7 +279,8 @@ The tests encode real clips, write a disc, and read it back with
 
 * the titles and their lengths;
 * the chapter positions;
-* the video, audio and subtitle streams and their languages;
+* the video, audio and subtitle streams and their languages, up to 32
+  sound tracks in one title;
 * that a title with a track of forced subtitles starts with it selected and
   subtitles off, and that ffmpeg draws only the forced subtitles when asked
   for those alone;

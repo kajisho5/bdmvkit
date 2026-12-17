@@ -10,8 +10,9 @@ import unittest
 
 from bdmvkit import BdmvError, Disc, pgs
 from bdmvkit.encode import AudioTrack, encode_clip
-from bdmvkit.formats import AUDIO_PID, CODING_AC3, CODING_LPCM, CODING_PG
-from bdmvkit.m2ts import stream_pids
+from bdmvkit.formats import AUDIO_PID, CODING_AC3, CODING_LPCM, CODING_PG, PG_PID
+from bdmvkit.igs import crc32
+from bdmvkit.m2ts import _pmt_sections, set_stream_types, stream_pids
 
 try:
     from . import bluray_sim
@@ -243,6 +244,76 @@ class TestAudioTracks(unittest.TestCase):
         with self.assertRaises(BdmvError) as cm:
             disc.write(os.path.join(self.tmp, "bad2"))
         self.assertIn("subtitle track 1", str(cm.exception))
+
+
+@unittest.skipUnless(ENCODE_OK, "needs ffmpeg with libx264")
+class TestThirtyTwoAudioTracks(unittest.TestCase):
+    """The most sound tracks a title can have (32): the clip's program map
+    table then runs over several packets, and is read and retyped whole."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = d = tempfile.mkdtemp(prefix="bdmvkit-32-")
+        cls.clip = encode_clip(source(os.path.join(d, "v.mp4"), 1), os.path.join(d, "v.m2ts"),
+                               fast=True, audio=[AudioTrack() for _ in range(32)])
+        cls.langs = [("en", "eng"), ("ja", "jpn"), ("fr", "fre"), ("de", "ger")] * 8
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def sections(self, path):
+        with open(path, "rb") as f:
+            data = f.read()
+        return list(_pmt_sections((i, data[i:i + 192]) for i in range(0, len(data), 192)))
+
+    def test_every_track_in_the_program_map_table(self):
+        section, where = self.sections(self.clip)[0]
+        self.assertGreater(where[-1] - where[0], 192)                 # (over several packets)
+        pids = stream_pids(self.clip)
+        self.assertEqual([pid for pid in pids if pid >= AUDIO_PID],
+                         [AUDIO_PID + k for k in range(32)])
+        disc = Disc()
+        disc.add_title(self.clip, audio=[("ac3", 2, a) for a, _ in self.langs])
+        disc.write(os.path.join(self.tmp, "checked"))                 # (every track found)
+
+    def test_retyped_over_several_packets(self):
+        copy = os.path.join(self.tmp, "copy.m2ts")
+        shutil.copyfile(self.clip, copy)
+        set_stream_types(copy, {AUDIO_PID + 31: CODING_LPCM}, chunk=192 * 7)
+        self.assertEqual(stream_pids(copy)[AUDIO_PID + 31], CODING_LPCM)
+        self.assertEqual(stream_pids(copy)[AUDIO_PID + 30], CODING_AC3)
+        sections = self.sections(copy)
+        self.assertEqual(len(sections), len(self.sections(self.clip)))
+        for section, _ in sections:
+            self.assertEqual(crc32(section), 0)                      # (the CRC made again)
+
+    @unittest.skipUnless(LIBBLURAY, "needs libbluray")
+    def test_read_back_and_started_on_the_last(self):
+        out = os.path.join(self.tmp, "disc")
+        disc = Disc()
+        disc.add_title(self.clip, audio=[("ac3", 2, a) for a, _ in self.langs], default_audio=32)
+        disc.write(out)
+        with bluray_sim.Disc(LIBBLURAY, out) as d:
+            a = d.playlist(1)
+            events = d.play(audio=True)
+        self.assertEqual(a["audio"], [(CODING_AC3, 3, b) for _, b in self.langs])
+        self.assertEqual([v for e, v in events if e == "audio_stream"][-1], 32)
+
+    def test_thirty_two_subtitle_tracks_found(self):
+        # (one sound track and 32 subtitle tracks run over a packet as well)
+        sup = subtitle_sup(os.path.join(self.tmp, "s.sup"), 0.2, 0.6)
+        clip = encode_clip(source(os.path.join(self.tmp, "s.mp4"), 1),
+                           os.path.join(self.tmp, "s.m2ts"), fast=True, sups=[sup] * 32)
+        self.assertEqual([pid for pid in stream_pids(clip) if pid >= PG_PID],
+                         [PG_PID + k for k in range(32)])
+
+    def test_more_than_32_refused(self):
+        disc = Disc()
+        disc.add_title(self.clip, audio=[("ac3", 2, "en")] * 33)
+        with self.assertRaises(BdmvError) as cm:
+            disc.write(os.path.join(self.tmp, "bad"))
+        self.assertIn("at most 32", str(cm.exception))
 
 
 class TestChecks(unittest.TestCase):
