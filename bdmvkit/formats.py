@@ -16,6 +16,12 @@ PG_PID = 0x1200                # + subtitle track number
 IG_PID = 0x1400                # a menu's buttons (Interactive Graphics)
 PMT_PID = 0x0100
 
+# A title's primary sound tracks: a player's PSR 1 holds the number of the
+# one playing, 1 to 32 (0xFF: none), as the BD-ROM patents describe it (US
+# 8,655,145 B2: "may be set to a value ranging from 1 to 32"). Their PIDs
+# are AUDIO_PID to AUDIO_PID + 31.
+MAX_AUDIO_TRACKS = 32
+
 # frame rate -> (video_format, frame_rate) codes; 25 and 29.97 fps are coded
 # as progressive frames in an interlaced (1080i) stream, as the format has
 # no 1080p at those rates
