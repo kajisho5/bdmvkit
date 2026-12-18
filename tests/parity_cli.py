@@ -22,7 +22,12 @@ This driver adds, for them:
 * `readsup FILE.sup`: pgs.forced_flags and pgs.decode (which reads back
   with pgs.unrle), as text, each object's pixels as their zlib CRC-32;
 * `ig SPEC.json OUT`: igs.ig_stream for buttons whose state pictures are
-  raw RGBA files (igs.quantize and igs.auto_nav within), written to OUT.
+  raw RGBA files (igs.quantize and igs.auto_nav within), written to OUT;
+* `encodeclip SPEC.json`: encode.encode_clip with the options the `encode`
+  command does not give (several sound tracks, LPCM or copied sound,
+  subtitle streams, a peak and an average video bit rate);
+* `disc DISC.json OUT [--move] [--fast]`: what `build` does, with
+  Disc.write's `move` (the clips moved into OUT, not copied).
 
 The JSON of `program`: {"titles": [TITLE], "playlists": [{"id", "items":
 [{"title", "first", "last"}], "order", "end"}], "menus": [{"id", "clip",
@@ -44,6 +49,10 @@ The JSON of `ig`: {"buttons": [{"id", "x", "y", "w", "h", "selected":
 FILE, "activated": FILE, "normal": FILE, "commands": [24 hex digits],
 "nav": {direction: id}, "auto"}], "frame_rate", "default", "popup",
 "button_offset", "follow_selection", "size": [W, H]}.
+The JSON of `encodeclip`: {"source", "out", "fps": [num, den], "chapters",
+"audio": a codec or [{"source", "codec", "channels", "stream",
+"bitrate"}], "channels", "sups", "max_bps", "fast", "bitrate"}; only
+"source" and "out" are required. `disc` reads what `build` reads.
 
 Any other command line goes to `python -m bdmvkit` (`contract`,
 `--version`). A BdmvError or an OSError is printed as `bdmvkit: ...` with
@@ -51,6 +60,7 @@ exit status 1, as bdmvkit's own command prints them."""
 
 import argparse
 import json
+import os
 import sys
 import types
 import zlib
@@ -58,9 +68,11 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bdmvkit import BdmvError, igs, m2ts, nav, pgs, program  # noqa: E402
+from bdmvkit import BdmvError, encode, igs, m2ts, nav, pgs, program  # noqa: E402
+from bdmvkit.disc import from_description  # noqa: E402
+from bdmvkit.formats import MAX_VIDEO_BPS  # noqa: E402
 
-COMMANDS = ("scan", "pids", "retype", "program", "sup", "readsup", "ig")
+COMMANDS = ("scan", "pids", "retype", "program", "sup", "readsup", "ig", "encodeclip", "disc")
 
 
 def scan(args):
@@ -177,6 +189,26 @@ def ig(args):
     print(f"buttons {len(buttons)} bytes {len(data)}")
 
 
+def encodeclip(args):
+    spec = _json(args.spec)
+    audio = spec.get("audio", "ac3")
+    if not isinstance(audio, str):
+        audio = [encode.AudioTrack(a.get("source"), a.get("codec", "ac3"), a.get("channels", 2),
+                                   a.get("stream", 0), a.get("bitrate")) for a in audio]
+    encode.encode_clip(spec["source"], spec["out"], fps=tuple(spec.get("fps", [24000, 1001])),
+                       chapters=spec.get("chapters", []), audio=audio, channels=spec.get("channels", 2),
+                       sups=spec.get("sups", []), max_bps=spec.get("max_bps", MAX_VIDEO_BPS),
+                       fast=bool(spec.get("fast")), bitrate=spec.get("bitrate"))
+    print(spec["out"])
+
+
+def disc(args):
+    spec = _json(args.spec)
+    d, play_all = from_description(spec, os.path.dirname(os.path.abspath(args.spec)))
+    res = d.write(args.out, move=args.move, play_all=play_all, fast=args.fast)
+    print(f"{args.out}: {res['titles']} title(s), {res['menus']} menu(s), chapters {res['chapters']}")
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if not argv or argv[0] not in COMMANDS:
@@ -203,10 +235,17 @@ def main(argv=None):
         s.add_argument("out")
     s = sub.add_parser("readsup")
     s.add_argument("sup")
+    s = sub.add_parser("encodeclip")
+    s.add_argument("spec")
+    s = sub.add_parser("disc")
+    s.add_argument("spec")
+    s.add_argument("out")
+    s.add_argument("--move", action="store_true")
+    s.add_argument("--fast", action="store_true")
     args = p.parse_args(argv)
     try:
         {"scan": scan, "pids": pids, "retype": retype, "program": write_program, "sup": sup, "readsup": readsup,
-         "ig": ig}[args.command](args)
+         "ig": ig, "encodeclip": encodeclip, "disc": disc}[args.command](args)
     except (BdmvError, OSError) as e:
         print(f"bdmvkit: {getattr(e, 'message', e)}", file=sys.stderr)
         return 1

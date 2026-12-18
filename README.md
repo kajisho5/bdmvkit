@@ -32,7 +32,9 @@ forced subtitles, 0.11 titles with up to 32 sound tracks. 0.11.1 stops on
 bad input with a `BdmvError` that says what is wrong, where 0.11 failed with
 a raw Python error (what is refused: below); 0.11.2 refuses a still menu's
 picture that ffmpeg cannot decode, where 0.11.1 kept ffmpeg running for
-ever.
+ever; 0.11.3 refuses a `disc.json` value of the wrong JSON type with a
+`BdmvError` that names it, and a title there may name its track of forced
+subtitles (`"forced_subtitle"`).
 
 ## Why
 
@@ -204,6 +206,14 @@ version bump; a unit test fails when it is stale.
  "play_all": true}
 ```
 
+`disc.json` takes what `Disc.add_title`, `add_playlist`, `add_menu` and
+`add_popup` take (see `python -m bdmvkit -h`), "forced_subtitle" among a
+title's keys. Its values are checked for their JSON type before anything is
+read: a value of the wrong type stops the build with a `BdmvError` that
+names it (`the disc description: titles[0].chapters[1] must be a number,
+not a string`). A key that is needed and missing is named too
+(`bdmvkit: 'clip'`).
+
 A proceedings disc (a conference or company event, 2 to 8 hours of
 sessions on one disc) starts from a plan: `bdmvkit plan` reads a chapter
 list, one `H:MM:SS Title` line per session (a YouTube chapter list, or
@@ -290,7 +300,10 @@ checks the sections above name:
 * a clip whose picture times wrap around the 33-bit, 90 kHz clock;
 * a still menu's picture that ffmpeg cannot decode (one frame of it is
   decoded before the menu is encoded: looped, it kept ffmpeg trying for
-  ever).
+  ever);
+* a `disc.json` value of the wrong JSON type (a list where an object goes,
+  a string where a number goes, a number with a fraction where a track
+  number goes, `true` where a title number goes).
 
 A clip that several titles, menus or transitions use is copied for each but
 the last, so `write_program(..., move=True)` moves it once; an empty title
@@ -339,9 +352,8 @@ The files' fixed bytes are checked as well.
 
 `rust/` holds a second implementation of bdmvkit in Rust (standard library
 only, no other crates), ported from bdmvkit's own Python source. It is
-phase 3 of oncemore's Rust roadmap. Every command is ported and checked
-byte for byte; a few library options that no command uses are still Python
-only (below).
+phase 3 of oncemore's Rust roadmap. Every command and every option of
+the library functions they call is ported and checked byte for byte.
 
 Ported: reading a clip back (`bdmvkit.m2ts`: `scan_m2ts`, the key frames
 and the span of the pictures that the clip information and the chapter
@@ -361,13 +373,10 @@ Graphics streams of menus (`bdmvkit.igs`: `ig_stream` with `quantize` and
 `plan` command), and encoding and building (`bdmvkit.encode` and
 `bdmvkit.disc`, the `encode` and `build` commands: the same ffmpeg and
 ffprobe command lines, run in the same order, the menus' and pop-up menus'
-clips, and the BDMV folder), with every refusal and error of the Python
-code.
-
-Still Python only: the options of `encode.encode_clip` that the `encode`
-command does not use (several sound tracks, LPCM or copied sound, subtitle
-streams, an average bit rate) and `Disc`'s forced subtitle track and
-`move`, which `build` does not use.
+clips, and the BDMV folder; `encode.encode_clip` with several sound
+tracks, LPCM or copied sound, subtitle streams and an average bit rate,
+and `Disc` with its forced subtitle track and `move`), with every refusal
+and error of the Python code.
 
 The Rust command `bdmvkit` takes `encode`, `build`, `plan`, `contract
 [--json]` and `--version` as the Python command does, and commands for the ported layers, which
@@ -377,8 +386,10 @@ PID TYPE [PID TYPE ...] [--chunk BYTES]`, `program SPEC.json OUT
 [--move]` (a program written as JSON, its clips copied or moved into
 `OUT/BDMV`), `sup SPEC.json OUT` (a subtitle track from cues of RGBA
 frames or index pictures), `readsup FILE.sup` (a track read back) and `ig
-SPEC.json OUT` (a menu's buttons from RGBA pictures).
-`tests/test_rust_parity.py` runs both on the same inputs, 894 command
+SPEC.json OUT` (a menu's buttons from RGBA pictures), `encodeclip
+SPEC.json` (`encode.encode_clip` with every option) and `disc DISC.json OUT
+[--move] [--fast]` (`build`, the clips moved with `--move`).
+`tests/test_rust_parity.py` runs both on the same inputs, 1027 command
 lines (clips made byte by byte, broken ones among them, and clips encoded
 by bdmvkit with ffmpeg: 1080p and 1080i, AC-3, LPCM and DTS, 32 sound
 tracks, subtitles, a menu and a pop-up menu; programs with titles,
@@ -391,9 +402,12 @@ many colours, and their refusals; pictures ffmpeg drew; chapter lists as
 text and as JSON, of every form and every mistake `plan` reads, with
 their options; `encode` and `build` with ffmpeg and ffprobe wrappers that
 log each call's arguments into a file compared like the others: sources
-with and without sound at every frame rate, discs of titles, playlists,
-still, moving and musical menus and pop-up menus, and their refusals and
-ffmpeg's errors), and checks that
+with and without sound at every frame rate, several sound tracks, LPCM,
+copied sound, subtitle streams and average bit rates (x264 at an average
+bit rate is not the same twice, so there the clip is compared by its
+arguments), discs of titles, playlists, still, moving and musical menus and
+pop-up menus, forced subtitles, clips moved, every wrong JSON type of a
+disc description, and their refusals and ffmpeg's errors), and checks that
 they give the same bytes: every file written or changed, standard output
 and the error messages.
 

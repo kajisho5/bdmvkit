@@ -12,7 +12,7 @@
 
 ffmpeg と x264 を使い、Blu-ray 向けの設定でクリップをエンコードする機能もあります。標準ライブラリ以外に依存せず、ffmpeg が必要なのはエンコードのときだけです。
 
-**状態：0.11。** チャプター・音声・字幕付きのタイトル、プレイリスト（順番・ランダム・シャッフル）と全再生、ボタンでタイトル・チャプター・プレイリスト・別のメニューへ移ったり音声と字幕を切り替えたり、選ぶボタンを指定してメニューを開いたりするメニューを作れます。ループ回数、終了時の移動先の上書き、リンクのトランジション、タイトルごとに使えなくするリモコンキー、720p にも対応します。このナビゲーションは [oncemore](https://github.com/kajisho5/oncemore) が書くものとバイト単位で同じです。0.4 で再生中のタイトルに重ねるポップアップメニューに、0.5 で動きや音楽のあるメニューに、0.6 で 720p メニューのボタンストリームに、0.7 で DTS-HD の音声トラックに、0.8 で記録ディスクのビットレート計画に、0.9 で動画や BGM を 1 回再生して最後の画面で止まるメニューに、0.10 で強制字幕のトラックに、0.11 で 1 タイトル 32 本までの音声トラックに対応しました。0.11.1 では、正しくない入力に対して、0.11 のように Python の生のエラーで止まるのではなく、何が悪いかを書いた `BdmvError` で止まります（断るものは後述）。0.11.2 では、ffmpeg がデコードできない静止メニューの画像を断ります。0.11.1 では ffmpeg が止まらなくなっていました。
+**状態：0.11。** チャプター・音声・字幕付きのタイトル、プレイリスト（順番・ランダム・シャッフル）と全再生、ボタンでタイトル・チャプター・プレイリスト・別のメニューへ移ったり音声と字幕を切り替えたり、選ぶボタンを指定してメニューを開いたりするメニューを作れます。ループ回数、終了時の移動先の上書き、リンクのトランジション、タイトルごとに使えなくするリモコンキー、720p にも対応します。このナビゲーションは [oncemore](https://github.com/kajisho5/oncemore) が書くものとバイト単位で同じです。0.4 で再生中のタイトルに重ねるポップアップメニューに、0.5 で動きや音楽のあるメニューに、0.6 で 720p メニューのボタンストリームに、0.7 で DTS-HD の音声トラックに、0.8 で記録ディスクのビットレート計画に、0.9 で動画や BGM を 1 回再生して最後の画面で止まるメニューに、0.10 で強制字幕のトラックに、0.11 で 1 タイトル 32 本までの音声トラックに対応しました。0.11.1 では、正しくない入力に対して、0.11 のように Python の生のエラーで止まるのではなく、何が悪いかを書いた `BdmvError` で止まります（断るものは後述）。0.11.2 では、ffmpeg がデコードできない静止メニューの画像を断ります。0.11.1 では ffmpeg が止まらなくなっていました。0.11.3 では、`disc.json` の値の JSON の型が違うとき、その値を名指しした `BdmvError` で断ります。また、`disc.json` のタイトルで強制字幕のトラックを指定できます（`"forced_subtitle"`）。
 
 ## なぜ作ったか
 
@@ -127,6 +127,8 @@ bdmvkit plan sessions.txt --disc bd50 --duration 6:00:00   # bit rates for a day
 bdmvkit contract --json      # machine-readable contract (AI Video Production OS registry)
 ```
 
+`disc.json` には `Disc.add_title`、`add_playlist`、`add_menu`、`add_popup` が受け取るものを書きます（`python -m bdmvkit -h` を参照）。タイトルには "forced_subtitle" も書けます。値は何かを読む前に JSON の型を確かめ、型が違えばその値を名指しした `BdmvError` で止まります（`the disc description: titles[0].chapters[1] must be a number, not a string`）。必要なキーがないときもそのキーを示します（`bdmvkit: 'clip'`）。
+
 学会や企業イベントの記録ディスク（2〜8 時間のセッションを 1 枚に収めるもの）は、計画から始めます。`bdmvkit plan` はチャプター一覧（セッションごとに `H:MM:SS タイトル` の 1 行。YouTube のチャプター一覧や slide-sync-skill の `--chapters-out`）か JSON（`{"sessions": [{"title", "start", "end", "floor"}], "duration"}`）を読み、セッションごとにタイトル（`--mode chapters` なら 1 つのタイトルのチャプター）を割り当て、BD-25 / BD-50 でそれぞれに使える映像ビットレート、画質の下限とそれを上回るかどうか、セッション名からのメニュー項目を出します。
 
 ```sh
@@ -164,6 +166,7 @@ encode_clip("session1.mp4", "session1.m2ts", bitrate=plan["titles"][0]["video_bp
 * プログラムの `video` が "1080" と "720" 以外のもの。
 * 映像の時刻が 33 ビット・90 kHz の時計を一周してしまうクリップ。
 * ffmpeg がデコードできない静止メニューの画像（メニューをエンコードする前に 1 フレームだけデコードしてみます。ループさせると ffmpeg がいつまでもデコードを試み続けていました）。
+* JSON の型が違う `disc.json` の値（オブジェクトのところにリスト、数のところに文字列、トラック番号のところに小数のある数、タイトル番号のところに `true` など）。
 
 いくつかのタイトル、メニュー、つなぎの映像が使うクリップは、最後の 1 つ以外ではコピーするので、`write_program(..., move=True)` でも移すのは 1 度です。空のタイトル ID もすべてのアクションで使えます（`chapter::2`）。
 
@@ -193,13 +196,11 @@ python -m unittest discover -s tests -t .
 
 ## Rust 実装
 
-`rust/` には、bdmvkit を Rust で書いたもう一つの実装があります（標準ライブラリだけで、ほかのクレートは使いません）。bdmvkit 自身の Python のソースから移したもので、oncemore の Rust 移行計画のフェーズ 3 にあたります。コマンドはすべて移してあり、バイト単位で確かめてあります。どのコマンドも使わないライブラリのオプションがいくつか、まだ Python だけにあります（下記）。
+`rust/` には、bdmvkit を Rust で書いたもう一つの実装があります（標準ライブラリだけで、ほかのクレートは使いません）。bdmvkit 自身の Python のソースから移したもので、oncemore の Rust 移行計画のフェーズ 3 にあたります。すべてのコマンドと、それが呼ぶライブラリ関数のすべてのオプションを移してあり、バイト単位で確かめてあります。
 
-移したもの：クリップの読み戻し（`bdmvkit.m2ts`。クリップ情報とチャプターマークのもとになるキーフレームと映像の範囲を読む `scan_m2ts`、プログラムマップテーブルのストリームを読む `stream_pids`、ストリームの種類を少しずつ読みながらその場で書き換えてセクションの CRC を作り直す `set_stream_types`）、プログラムからディスクのナビゲーションを書く部分（`bdmvkit.nav.write_program` と、それが使うもの：タイトル、プレイリスト、メニューとその検査の `bdmvkit.program`、EP マップを含むクリップ情報の `bdmvkit.clip`、チャプターマークとストリーム表を含むプレイリストの `bdmvkit.playlist`、ナビゲーション命令と `index.bdmv`・`MovieObject.bdmv` の `bdmvkit.hdmv`、`bdmvkit.uops` と `bdmvkit.formats`）、PGS 字幕（`bdmvkit.pgs`。`timeline`、`indexed`、`palette`、`picture_palette`、`rle`、`write_sup` と、トラックを読み戻す `forced_flags`、`decode`、`unrle`）、メニューの Interactive Graphics ストリーム（`bdmvkit.igs`。`quantize` と `auto_nav` を含む `ig_stream`）、セッションを集めたディスクのビットレート計画（`bdmvkit.plan`、`plan` コマンド）、エンコードとディスクの組み立て（`bdmvkit.encode` と `bdmvkit.disc`、`encode`・`build` コマンド。ffmpeg と ffprobe のコマンドラインも呼ぶ順番も同じで、メニューとポップアップメニューのクリップと BDMV フォルダーを作ります）。Python のコードが出す拒否とエラーもすべて同じです。
+移したもの：クリップの読み戻し（`bdmvkit.m2ts`。クリップ情報とチャプターマークのもとになるキーフレームと映像の範囲を読む `scan_m2ts`、プログラムマップテーブルのストリームを読む `stream_pids`、ストリームの種類を少しずつ読みながらその場で書き換えてセクションの CRC を作り直す `set_stream_types`）、プログラムからディスクのナビゲーションを書く部分（`bdmvkit.nav.write_program` と、それが使うもの：タイトル、プレイリスト、メニューとその検査の `bdmvkit.program`、EP マップを含むクリップ情報の `bdmvkit.clip`、チャプターマークとストリーム表を含むプレイリストの `bdmvkit.playlist`、ナビゲーション命令と `index.bdmv`・`MovieObject.bdmv` の `bdmvkit.hdmv`、`bdmvkit.uops` と `bdmvkit.formats`）、PGS 字幕（`bdmvkit.pgs`。`timeline`、`indexed`、`palette`、`picture_palette`、`rle`、`write_sup` と、トラックを読み戻す `forced_flags`、`decode`、`unrle`）、メニューの Interactive Graphics ストリーム（`bdmvkit.igs`。`quantize` と `auto_nav` を含む `ig_stream`）、セッションを集めたディスクのビットレート計画（`bdmvkit.plan`、`plan` コマンド）、エンコードとディスクの組み立て（`bdmvkit.encode` と `bdmvkit.disc`、`encode`・`build` コマンド。ffmpeg と ffprobe のコマンドラインも呼ぶ順番も同じで、メニューとポップアップメニューのクリップと BDMV フォルダーを作ります）。複数の音声トラック、LPCM やそのままコピーする音声、字幕ストリーム、平均ビットレートを使う `encode.encode_clip` と、強制字幕トラックと `move` を使う `Disc` も含みます。Python のコードが出す拒否とエラーもすべて同じです。
 
-まだ Python だけにあるもの：`encode` コマンドが使わない `encode.encode_clip` のオプション（複数の音声トラック、LPCM やそのままコピーする音声、字幕ストリーム、平均ビットレート）と、`build` が使わない `Disc` の強制字幕トラックと `move`。
-
-Rust のコマンド `bdmvkit` は、`encode`、`build`、`plan`、`contract [--json]`、`--version` を Python のコマンドと同じように受け付けます。移した部分には専用のコマンドがあり、`tests/parity_cli.py` が bdmvkit 自身の関数を呼んで同じものを Python で用意しています：`scan CLIP.m2ts [--video-pid N]`、`pids CLIP.m2ts`、`retype CLIP.m2ts PID TYPE [PID TYPE ...] [--chunk BYTES]`、`program SPEC.json OUT [--move]`（JSON で書いたプログラム。クリップは `OUT/BDMV` にコピーするか移します）、`sup SPEC.json OUT`（RGBA のフレームかインデックスの画像のキューから字幕トラックを作る）、`readsup FILE.sup`（トラックを読み戻す）、`ig SPEC.json OUT`（RGBA の画像からメニューのボタンを作る）。`tests/test_rust_parity.py` は両方を同じ入力で 894 通りのコマンドラインについて動かし（1 バイトずつ組み立てたクリップと、その壊れたもの、bdmvkit が ffmpeg でエンコードしたクリップ：1080p と 1080i、AC-3・LPCM・DTS、32 本の音声トラック、字幕、メニューとポップアップメニュー。プログラムは、タイトル、チャプター、順番どおり・ランダム・シャッフルのプレイリスト、静止したメニューと動くメニュー、ポップアップメニュー、つなぎの映像、検査が出す拒否のすべて。字幕は、間の詰まったキュー、強制表示、空のもの、途中で切れたもの、色の多いもの、色の書き方が正しくないもの。あらゆる種類のセグメントで切れたり壊れたりしたトラックと、ffmpeg がクリップから取り出したトラック。矢印の行き先のあるボタンとないボタン、色の多いボタンのメニューと、その拒否。ffmpeg が描いた画像。テキストと JSON のチャプターリストを、`plan` が読むあらゆる形と誤りについて、オプションとともに。`encode` と `build` は、呼ばれるたびに引数をファイルに書き残す ffmpeg と ffprobe のラッパーを通して動かし、そのファイルもほかのファイルと同じように比べます：音声のあるソースとないソースをすべてのフレームレートで、タイトル、プレイリスト、静止したメニュー・動くメニュー・音楽つきのメニュー、ポップアップメニューのディスクを、その拒否と ffmpeg のエラーとともに）、書いたり書き換えたりしたすべてのファイル、標準出力、エラーメッセージが同じバイトになることを確かめます。
+Rust のコマンド `bdmvkit` は、`encode`、`build`、`plan`、`contract [--json]`、`--version` を Python のコマンドと同じように受け付けます。移した部分には専用のコマンドがあり、`tests/parity_cli.py` が bdmvkit 自身の関数を呼んで同じものを Python で用意しています：`scan CLIP.m2ts [--video-pid N]`、`pids CLIP.m2ts`、`retype CLIP.m2ts PID TYPE [PID TYPE ...] [--chunk BYTES]`、`program SPEC.json OUT [--move]`（JSON で書いたプログラム。クリップは `OUT/BDMV` にコピーするか移します）、`sup SPEC.json OUT`（RGBA のフレームかインデックスの画像のキューから字幕トラックを作る）、`readsup FILE.sup`（トラックを読み戻す）、`ig SPEC.json OUT`（RGBA の画像からメニューのボタンを作る）、`encodeclip SPEC.json`（すべてのオプションを使える `encode.encode_clip`）、`disc DISC.json OUT [--move] [--fast]`（`build` と同じ。`--move` でクリップを移します）。`tests/test_rust_parity.py` は両方を同じ入力で 1027 通りのコマンドラインについて動かし（1 バイトずつ組み立てたクリップと、その壊れたもの、bdmvkit が ffmpeg でエンコードしたクリップ：1080p と 1080i、AC-3・LPCM・DTS、32 本の音声トラック、字幕、メニューとポップアップメニュー。プログラムは、タイトル、チャプター、順番どおり・ランダム・シャッフルのプレイリスト、静止したメニューと動くメニュー、ポップアップメニュー、つなぎの映像、検査が出す拒否のすべて。字幕は、間の詰まったキュー、強制表示、空のもの、途中で切れたもの、色の多いもの、色の書き方が正しくないもの。あらゆる種類のセグメントで切れたり壊れたりしたトラックと、ffmpeg がクリップから取り出したトラック。矢印の行き先のあるボタンとないボタン、色の多いボタンのメニューと、その拒否。ffmpeg が描いた画像。テキストと JSON のチャプターリストを、`plan` が読むあらゆる形と誤りについて、オプションとともに。`encode` と `build` は、呼ばれるたびに引数をファイルに書き残す ffmpeg と ffprobe のラッパーを通して動かし、そのファイルもほかのファイルと同じように比べます：音声のあるソースとないソースをすべてのフレームレートで、複数の音声トラック、LPCM、そのままコピーする音声、字幕ストリーム、平均ビットレート（平均ビットレートの x264 は毎回同じ出力にならないので、そこではクリップを引数で比べます）、タイトル、プレイリスト、静止したメニュー・動くメニュー・音楽つきのメニュー、ポップアップメニュー、強制字幕、移したクリップのディスク、ディスクの記述の JSON の型の誤りのすべてを、その拒否と ffmpeg のエラーとともに）、書いたり書き換えたりしたすべてのファイル、標準出力、エラーメッセージが同じバイトになることを確かめます。
 
 ```sh
 cargo build --release --manifest-path rust/Cargo.toml   # rust/target/release/bdmvkit

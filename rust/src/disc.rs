@@ -63,6 +63,7 @@ pub struct DiscTitle {
     pub default_audio: Option<i64>,
     pub default_subtitle: Option<i64>,
     pub prohibit: Vec<String>,
+    pub forced_subtitle: Option<i64>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -166,6 +167,7 @@ impl Disc {
         }
         track_number("default_audio", t.default_audio, t.audio.len())?;
         track_number("default_subtitle", t.default_subtitle, t.subtitles.len())?;
+        track_number("forced_subtitle", t.forced_subtitle, t.subtitles.len())?;
         let chapters = if t.chapters.is_empty() { vec![Num::Float(0.0)] } else { t.chapters.clone() };
         self.titles.push(DiscTitle { chapters, ..t });
         Ok(self.titles.len())
@@ -253,7 +255,7 @@ impl Disc {
             let subtitles = t.subtitles.iter().enumerate().map(|(k, l)| Subtitle {
                 lang: lang(l.as_deref()),
                 default: Some(k as i64 + 1) == t.default_subtitle,
-                forced: false,
+                forced: Some(k as i64 + 1) == t.forced_subtitle,
             }).collect();
             titles.push(Title {
                 id: n.to_string(), clip: t.clip.clone(), fps: (Num::Int(t.fps.0), Num::Int(t.fps.1)),
@@ -440,4 +442,211 @@ fn add_popup(t: &DiscTitle, buttons: &[MenuButton], default: Option<&str>, pt: &
     })?;
     std::fs::write(&sup, data).map_err(|e| crate::errors::os_error(&e, &sup))?;
     encode::add_ig_stream(&t.clip, &sup, &pt.clip)
+}
+
+// -- a disc described as JSON (disc._check) -------------------------------------------------
+
+use crate::json::Json;
+
+/// disc._kind: what a JSON value is, in words.
+fn kind(v: &Json) -> &'static str {
+    match v {
+        Json::Null => "null",
+        Json::Bool(_) => "true or false",
+        Json::Int(_) | Json::Float(_) => "a number",
+        Json::Str(s) if s.is_empty() => "an empty string",
+        Json::Str(_) => "a string",
+        Json::Arr(_) => "a list",
+        Json::Obj(_) => "an object",
+    }
+}
+
+fn fail(where_: &str, what: &str, v: &Json) -> Result<()> {
+    let k = match v {
+        Json::Arr(a) if !a.is_empty() => format!("a list of {} value{}", a.len(), if a.len() > 1 { "s" } else { "" }),
+        v => kind(v).to_string(),
+    };
+    bdmv(format!("the disc description: {where_} must be {what}, not {k}"))
+}
+
+fn number(v: &Json) -> bool {
+    matches!(v, Json::Int(_) | Json::Float(_))
+}
+fn whole(v: &Json) -> bool {
+    matches!(v, Json::Int(_))
+}
+fn text(v: &Json) -> bool {
+    matches!(v, Json::Str(_))
+}
+fn name(v: &Json) -> bool {
+    matches!(v, Json::Str(s) if !s.is_empty())
+}
+fn is_list(v: &Json) -> bool {
+    matches!(v, Json::Arr(_))
+}
+fn number_or_text(v: &Json) -> bool {
+    number(v) || text(v)
+}
+fn whole_or_text(v: &Json) -> bool {
+    whole(v) || text(v)
+}
+fn null_or_text(v: &Json) -> bool {
+    *v == Json::Null || text(v)
+}
+fn nav_ids(v: &Json) -> bool {
+    matches!(v, Json::Obj(o) if o.iter().all(|(_, x)| text(x)))
+}
+
+type Check = fn(&Json) -> bool;
+type Part = (Check, &'static str, bool);
+
+/// values(): a list of `low` to parts.len() values, each a Part.
+fn values(where_: &str, v: &Json, low: usize, what: &str, parts: &[Part]) -> Result<()> {
+    let Json::Arr(a) = v else { return fail(where_, what, v) };
+    if a.len() < low || a.len() > parts.len() {
+        return fail(where_, what, v);
+    }
+    for (k, (x, (ok, part, null))) in a.iter().zip(parts).enumerate() {
+        if !(*x == Json::Null && *null) && !ok(x) {
+            return fail(&format!("{where_}[{k}]"), part, x);
+        }
+    }
+    Ok(())
+}
+
+const TRACK: [Part; 4] = [(text, "a codec name", false), (whole, "a whole number", false),
+                          (text, "a language code", true), (whole, "a whole number", false)];
+const ITEM: [Part; 3] = [(whole_or_text, "a title number", false), (whole, "a whole number", true),
+                         (whole, "a whole number", true)];
+
+fn track(where_: &str, v: &Json) -> Result<()> {
+    values(where_, v, 3, "[codec, channels, language] or [codec, channels, language, rate]", &TRACK)
+}
+
+fn item(where_: &str, v: &Json) -> Result<()> {
+    if whole(v) {
+        return Ok(());
+    }
+    values(where_, v, 1, "a title number or [title, first chapter, last chapter]", &ITEM)
+}
+
+fn json_button(where_: &str, v: &Json) -> Result<()> {
+    check(where_, v, &BUTTON)
+}
+
+/// What each value of a list must be.
+enum Each {
+    No,
+    Is(Check, &'static str),
+    Own(fn(&str, &Json) -> Result<()>),
+}
+
+/// (key, check, what it must be, whether null is allowed, each value)
+type Field = (&'static str, Check, &'static str, bool, Each);
+
+const LIST: (Check, &str, bool) = (is_list, "a list", false);
+const FPS: &str = "a frame rate (\"24000/1001\")";
+
+const TOP: [Field; 5] = [
+    ("first_play", text, "an action", true, Each::No), ("title_key", text, "an action", true, Each::No),
+    ("titles", LIST.0, LIST.1, false, Each::No), ("playlists", LIST.0, LIST.1, false, Each::No),
+    ("menus", LIST.0, LIST.1, false, Each::No),
+];
+const BUTTON: [Field; 11] = [
+    ("id", text, "a string", false, Each::No), ("x", number_or_text, "a number", false, Each::No),
+    ("y", number_or_text, "a number", false, Each::No), ("selected", name, "a file name", false, Each::No),
+    ("activated", text, "a file name", true, Each::No), ("normal", text, "a file name", true, Each::No),
+    ("action", text, "an action", true, Each::No), ("nav", nav_ids, "an object of button ids", false, Each::No),
+    ("audio", whole, "a whole number", true, Each::No), ("subtitle", whole, "a whole number", true, Each::No),
+    ("override", text, "a string", true, Each::No),
+];
+const TITLE: [Field; 10] = [
+    ("clip", name, "a file name", false, Each::No), ("fps", number_or_text, FPS, false, Each::No),
+    ("chapters", LIST.0, LIST.1, false, Each::Is(number, "a number")),
+    ("audio", LIST.0, LIST.1, false, Each::Own(track)),
+    ("subtitles", LIST.0, LIST.1, false, Each::Is(null_or_text, "a language code")),
+    ("end", text, "an action", true, Each::No), ("default_audio", whole, "a whole number", true, Each::No),
+    ("default_subtitle", whole, "a whole number", true, Each::No),
+    ("forced_subtitle", whole, "a whole number", true, Each::No),
+    ("prohibit", LIST.0, LIST.1, false, Each::Is(text, "a key name")),
+];
+const POPUP: [Field; 2] = [("buttons", LIST.0, LIST.1, false, Each::No),
+                           ("default", text, "a button id", true, Each::No)];
+const PLAYLIST: [Field; 4] = [
+    ("id", text, "a string", false, Each::No), ("items", LIST.0, LIST.1, false, Each::Own(item)),
+    ("order", text, "a string", false, Each::No), ("end", text, "an action", true, Each::No),
+];
+const MENU: [Field; 11] = [
+    ("id", text, "a string", false, Each::No), ("background", name, "a file name", false, Each::No),
+    ("buttons", LIST.0, LIST.1, false, Each::No), ("fps", number_or_text, FPS, false, Each::No),
+    ("default", text, "a button id", true, Each::No), ("loop", whole, "a whole number", true, Each::No),
+    ("end", text, "an action", true, Each::No), ("prohibit", LIST.0, LIST.1, false, Each::Is(text, "a key name")),
+    ("seconds", number, "a number", true, Each::No), ("music", text, "a file name", true, Each::No),
+    ("loop_point", number, "a number", true, Each::No),
+];
+
+fn each(where_: &str, v: &Json, how: &Each) -> Result<()> {
+    let Json::Arr(a) = v else { return Ok(()) };
+    for (k, x) in a.iter().enumerate() {
+        let w = format!("{where_}[{k}]");
+        match how {
+            Each::No => {}
+            Each::Is(ok, what) => {
+                if !ok(x) {
+                    return fail(&w, what, x);
+                }
+            }
+            Each::Own(f) => f(&w, x)?,
+        }
+    }
+    Ok(())
+}
+
+fn check(where_: &str, o: &Json, fields: &[Field]) -> Result<()> {
+    if !matches!(o, Json::Obj(_)) {
+        return fail(where_, "an object", o);
+    }
+    for (key, ok, what, null, elem) in fields {
+        let w = if where_.is_empty() { key.to_string() } else { format!("{where_}.{key}") };
+        let Some(v) = o.get(key) else { continue };
+        if *v == Json::Null && *null {
+            continue;
+        }
+        if !ok(v) {
+            return fail(&w, what, v);
+        }
+        each(&w, v, elem)?;
+    }
+    Ok(())
+}
+
+fn list_of<'a>(o: &'a Json, key: &str) -> &'a [Json] {
+    match o.get(key) {
+        Some(Json::Arr(a)) => a,
+        _ => &[],
+    }
+}
+
+/// disc._check: the JSON types of a disc description, before anything is made.
+pub fn check_description(spec: &Json) -> Result<()> {
+    if !matches!(spec, Json::Obj(_)) {
+        return bdmv(format!("the disc description must be an object, not {}", kind(spec)));
+    }
+    check("", spec, &TOP)?;
+    for (n, t) in list_of(spec, "titles").iter().enumerate() {
+        check(&format!("titles[{n}]"), t, &TITLE)?;
+        if let Some(p) = t.get("popup").filter(|p| p.truthy()) {
+            check(&format!("titles[{n}].popup"), p, &POPUP)?;
+            each(&format!("titles[{n}].popup.buttons"), p.get("buttons").unwrap_or(&Json::Arr(vec![])),
+                 &Each::Own(json_button))?;
+        }
+    }
+    for (n, p) in list_of(spec, "playlists").iter().enumerate() {
+        check(&format!("playlists[{n}]"), p, &PLAYLIST)?;
+    }
+    for (n, m) in list_of(spec, "menus").iter().enumerate() {
+        check(&format!("menus[{n}]"), m, &MENU)?;
+        each(&format!("menus[{n}].buttons"), m.get("buttons").unwrap_or(&Json::Arr(vec![])), &Each::Own(json_button))?;
+    }
+    Ok(())
 }

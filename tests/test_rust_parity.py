@@ -92,13 +92,15 @@ def same_exception(rust, python):
 
 
 class Case:
-    def __init__(self, argv, files=None, status_only=False, python=None, path=None):
+    def __init__(self, argv, files=None, status_only=False, python=None, path=None, unread=()):
         self.argv = argv
         self.files = dict(files or {})      # name -> bytes, or a path to copy
         self.status_only = status_only
         self.python = python                # the Python command, when not the driver
         self.path = path                    # PATH for the run (the ffmpeg wrappers), its folder named <cwd> in
                                             # standard output and error
+        self.unread = set(unread)           # files compared by name only (x264 at an average bit rate
+                                            # is not the same twice: its arguments are, in tools.log)
 
 
 def snapshot(d):
@@ -150,7 +152,7 @@ class Parity(unittest.TestCase):
         else:
             self.assertEqual(rs.stderr, py.stderr, f"{name}: standard error")
         self.assertEqual(sorted(rs_files), sorted(py_files), f"{name}: the files")
-        for f in py_files:
+        for f in set(py_files) - case.unread:
             self.assertTrue(rs_files[f] == py_files[f], f"{name}: {f} differs")
 
     def run_cases(self, cases):
@@ -1200,8 +1202,11 @@ def tool_fixtures(fx):
     sup = str(fx / "sub.sup")
     pgs.write_sup(sup, [(0.5, 1.5, pgs.indexed(bytes(rgba), W, H), pgs.palette("#FFFFFF", "#000000"))], (W, H))
     enc("subs", 2, sups=[sup])
-    os.remove(sup)
     source(fx / "src.mp4", 2)
+    ffmpeg("-f", "lavfi", "-i", "testsrc2=size=640x360:rate=24000/1001:duration=2", "-f", "lavfi", "-i",
+           "sine=f=440:d=2:r=48000", "-f", "lavfi", "-i", "sine=f=660:d=1:r=48000", "-map", "0", "-map", "1",
+           "-map", "2", "-c:a", "ac3", str(fx / "dual.mkv"))
+    ffmpeg("-f", "lavfi", "-i", "sine=f=550:d=2:r=48000", "-c:a", "ac3", str(fx / "sound.ac3"))
     source(fx / "quiet.mp4", 2, tone=False)
     source(fx / "src25.mp4", 2, "25")
     source(fx / "motion.mp4", 2, size="320x180")
@@ -1292,7 +1297,7 @@ def tool_cases(fx):
         {"clip": "two.m2ts", "audio": [["ac3", 2, "en"], ["lpcm", 2, "ja"]], "popup": {"buttons": [
             {"id": "s", "x": 10, "y": 10, "selected": "btn.png", "action": "audio:2"}]}}], "menus": [main]}, "--fast")
     yield "build, playlists", build({"titles": [t24, {"clip": "two.m2ts", "audio": [["ac3", 2, "en"], ["lpcm", 2]]}],
-                                     "playlists": [{"id": "all", "items": [1, [2], [1, 2], [1, 0, 2], True]},
+                                     "playlists": [{"id": "all", "items": [1, [2], [1, 2], [1, 0, 2], ["2", None, 1]]},
                                                    {"id": "mix", "items": [1, 2], "order": "shuffle",
                                                     "end": "title:1"}],
                                      "first_play": "playlist:all"})
@@ -1352,6 +1357,102 @@ def tool_cases(fx):
     yield "build, a description in a folder", build({"titles": [{"clip": "../p24.m2ts"}]}, name="d/disc.json")
     for argv in ([], ["a"], ["a", "b", "c"], ["a", "b", "--fast=1"], ["-h"], ["a", "b", "--bogus"]):
         yield f"argv build {' '.join(argv)}", Case(["build", *argv], python=PYTHON_CLI, status_only=True)
+
+    # a disc description of the wrong JSON types: the same BdmvError
+    bad = [[], "x", None, 1, {"first_play": 3}, {"titles": {}}, {"titles": None}, {"playlists": "a"},
+           {"menus": 1}, {"titles": ["p24.m2ts"]}]
+    for t in ({"clip": None}, {"clip": ""}, {"clip": 5}, {"fps": None}, {"fps": [24000, 1001]}, {"fps": True},
+              {"chapters": "0"}, {"chapters": [0, "1"]}, {"chapters": [True]}, {"chapters": None},
+              {"audio": "ac3"}, {"audio": ["ac3"]}, {"audio": [[5, 2, "en"]]}, {"audio": [["ac3", 2]]},
+              {"audio": [["ac3", 2.0, "en"]]}, {"audio": [["ac3", 2, 5]]}, {"audio": [["ac3", 2, None]]},
+              {"audio": [["ac3", 2, "en", 48000.0]]}, {"audio": [["ac3", 2, "en", 48000, 1]]},
+              {"audio": [{"codec": "ac3"}]}, {"subtitles": "en"}, {"subtitles": [1]}, {"end": 1},
+              {"default_audio": "1"}, {"default_audio": 1.0}, {"default_audio": True}, {"forced_subtitle": "x"},
+              {"prohibit": "menu"}, {"prohibit": [1]}, {"popup": [1]}, {"popup": {"buttons": "x"}},
+              {"popup": {"buttons": [1]}}, {"popup": {"buttons": [btn], "default": 1}}, {"popup": 0},
+              {"end": None, "default_audio": None, "audio": [["ac3", 2, "en"]], "x": [1]}):
+        bad.append({"titles": [{**t24, **t}]})
+    for p in ([], {"id": 1, "items": [1]}, {"id": "a", "items": 1}, {"id": "a", "items": [True]},
+              {"id": "a", "items": [[]]}, {"id": "a", "items": [[1, 2, 3, 4]]}, {"id": "a", "items": [[1.5]]},
+              {"id": "a", "items": [[1, "2"]]}, {"id": "a", "items": [1], "order": None},
+              {"id": "a", "items": [1], "end": []}):
+        bad.append({"titles": [t24], "playlists": [p]})
+    for m in ("m", {"id": None}, {"background": ""}, {"background": 1}, {"buttons": {}}, {"fps": 25.0},
+              {"default": 1}, {"loop": 1.5}, {"loop": "2"}, {"end": 1}, {"prohibit": ["x", 2]}, {"seconds": "1"},
+              {"music": 1}, {"loop_point": "1"}):
+        bad.append({"titles": [t24], "menus": [m if isinstance(m, str) else {**main, **m}]})
+    for b in ([], {"id": 1}, {"x": None}, {"x": [1]}, {"y": True}, {"selected": ""}, {"selected": None},
+              {"activated": 1}, {"normal": []}, {"action": 1}, {"nav": []}, {"nav": {"up": 1}}, {"audio": 1.0},
+              {"subtitle": "1"}, {"override": 1}, {"x": "160", "auto": "yes"}):
+        bad.append({"titles": [t24], "menus": [{**main, "buttons": [b if isinstance(b, list) else {**btn, **b}]}]})
+    for k, spec in enumerate(bad):
+        yield f"build, strange JSON {k}: {json.dumps(spec)[:60]}", build(spec)
+
+    # the driver's disc (Disc.write's move) and the forced subtitle track
+    def disc(spec, *argv):
+        return Case(["disc", "disc.json", "out", *argv], {**media, **clips, "disc.json": json.dumps(spec).encode()},
+                    path=path)
+
+    forced = {"clip": "subs.m2ts", "subtitles": ["en"], "forced_subtitle": 1}
+    yield "build, a forced subtitle track", build({"titles": [forced]})
+    yield "build, a forced and default subtitle track", build({"titles": [{**forced, "default_subtitle": 1}]})
+    yield "build, forced subtitle track 2", build({"titles": [{**forced, "forced_subtitle": 2}]})
+    yield "build, forced subtitle track 0", build({"titles": [{**forced, "forced_subtitle": 0}]})
+    yield "disc, copied", disc({"titles": [t24, {"clip": "two.m2ts"}]})
+    yield "disc, moved", disc({"titles": [t24, {"clip": "two.m2ts"}]}, "--move")
+    yield "disc, a clip moved after its last use", disc({"titles": [t24, forced, t24]}, "--move")
+    yield "disc, moved with a menu", disc({"titles": [t24], "menus": [main]}, "--move", "--fast")
+    yield "disc, moved with a pop-up menu", disc({"titles": [{**t24, "popup": {"buttons": [btn]}}]}, "--fast",
+                                                "--move")
+    yield "disc, a refusal before anything moves", disc({"titles": [t24, {**forced, "forced_subtitle": 3}]},
+                                                       "--move")
+    yield "disc, a missing clip moved", disc({"titles": [{"clip": "nothing.m2ts"}]}, "--move")
+    for argv in ([], ["a"], ["a", "b", "c"], ["a", "b", "--move=1"], ["a", "b", "--bogus"], ["-h"]):
+        yield f"argv disc {' '.join(argv)}", Case(["disc", *argv], status_only=True)
+
+    # the driver's encodeclip: encode_clip's options
+    sources = {**media, "dual.mkv": fx / "dual.mkv", "sound.ac3": fx / "sound.ac3", "sub.sup": fx / "sub.sup"}
+
+    def clip(source="src.mp4", **spec):
+        return Case(["encodeclip", "clip.json"],
+                    {**sources, "clip.json": json.dumps({"source": source, "out": "out.m2ts", "fast": True,
+                                                         **spec}).encode()}, path=path,
+                    unread=["out.m2ts"] if spec.get("bitrate") else [])
+
+    yield "encodeclip, the defaults", clip()
+    yield "encodeclip, LPCM", clip(audio="lpcm")
+    yield "encodeclip, 5.1 AC-3", clip(audio="ac3", channels=6)
+    yield "encodeclip, copied sound", clip(audio="copy", source="dual.mkv")
+    yield "encodeclip, three tracks", clip(audio=[{}, {"codec": "lpcm"}, {"source": "music.wav", "bitrate": 256000}])
+    yield "encodeclip, a copied file", clip(audio=[{"source": "sound.ac3", "codec": "copy"}])
+    yield "encodeclip, the second stream", clip(source="dual.mkv", audio=[{"stream": 1, "codec": "copy"},
+                                                                           {"stream": 0, "channels": 6}])
+    yield "encodeclip, the same file twice", clip(audio=[{"source": "music.wav"}, {"source": "music.wav",
+                                                                                   "codec": "lpcm"}])
+    yield "encodeclip, silence twice", clip(source="quiet.mp4", audio=[{}, {"codec": "lpcm"}])
+    yield "encodeclip, a stream that is not there", clip(audio=[{"stream": 3}, {}])
+    yield "encodeclip, a missing sound file", clip(audio=[{"source": "nothing.wav"}])
+    yield "encodeclip, nothing to copy", clip(source="quiet.mp4", audio=[{"codec": "copy"}])
+    yield "encodeclip, no stream 2 to copy", clip(audio=[{}, {"codec": "copy", "stream": 2}])
+    yield "encodeclip, an unknown codec", clip(audio=[{}, {"codec": "dts"}])
+    yield "encodeclip, an unknown codec as a word", clip(audio="mp3")
+    yield "encodeclip, no tracks", clip(audio=[])
+    yield "encodeclip, an empty source name", clip(audio=[{"source": ""}])
+    yield "encodeclip, a subtitle stream", clip(sups=["sub.sup"], chapters=[0, 1])
+    yield "encodeclip, two subtitle streams and two tracks", clip(sups=["sub.sup", "sub.sup"],
+                                                                 audio=[{}, {"codec": "lpcm"}])
+    yield "encodeclip, a missing subtitle stream", clip(sups=["nothing.sup"])
+    yield "encodeclip, an average bit rate", clip(bitrate=4000000)
+    yield "encodeclip, a bit rate with a fraction", clip(bitrate=4000000.5, fps=[25, 1], source="src25.mp4")
+    yield "encodeclip, a bit rate of 0", clip(bitrate=0)
+    yield "encodeclip, a bit rate over the peak", clip(bitrate=30000000, max_bps=20000000)
+    yield "encodeclip, a bit rate of 0.0", clip(bitrate=0.0)
+    yield "encodeclip, a lower peak", clip(max_bps=20000000, fast=False, chapters=[0.5])
+    yield "encodeclip, 60 fps", clip(fps=[60, 1])
+    yield "encodeclip, without ffmpeg", Case(["encodeclip", "clip.json"], {"clip.json": json.dumps(
+        {"source": "src.mp4", "out": "out.m2ts", "audio": []}).encode()}, path=str(fx / "none"))
+    for argv in ([], ["a", "b"], ["-h"]):
+        yield f"argv encodeclip {' '.join(argv)}", Case(["encodeclip", *argv], status_only=True)
 
 
 @unittest.skipUnless(CARGO and ENCODE_OK, "needs cargo and ffmpeg with libx264")

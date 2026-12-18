@@ -15,10 +15,11 @@ file. A button may also have "activated" and "normal" pictures, "nav"
 ({"up": id, ...}), "auto", "audio", "subtitle" and "override"; a menu
 "default" (a button id), "fps", "loop", "end", "seconds", "prohibit",
 "music" (a sound file) and "loop_point" (its "background" may be a video); a
-title "default_audio", "default_subtitle", "prohibit" and "popup" ({"buttons":
-[...], "default"}: its pop-up menu, buttons as a menu's). The disc may have
-"playlists" ([{"id", "items": [n or [n, first, last]], "order", "end"}]),
-"first_play" and "title_key".
+title "default_audio", "default_subtitle", "forced_subtitle", "prohibit"
+and "popup" ({"buttons": [...], "default"}: its pop-up menu, buttons as a
+menu's). The disc may have "playlists" ([{"id", "items": [n or [n, first,
+last]], "order", "end"}]), "first_play" and "title_key". A value of the
+wrong JSON type is refused before anything is read (disc._check).
 
 CHAPTERS: "H:MM:SS Title" lines, one per session, or JSON ({"sessions":
 [{"title", "start", "end", "floor"}], "duration"}); plan prints the plan as
@@ -32,15 +33,10 @@ import sys
 
 from . import __version__
 from .contract import contract
-from .disc import Disc, MenuButton
+from .disc import _fps, from_description
 from .encode import encode_clip
 from .errors import BdmvError
 from .plan import plan_disc, read_chapters
-
-
-def _fps(text):
-    num, _, den = str(text).partition("/")
-    return int(num), int(den or 1)
 
 
 def _times(text):
@@ -93,38 +89,8 @@ def main(argv=None):
             return 0
         with open(args.disc, encoding="utf-8") as f:
             spec = json.load(f)
-        base = os.path.dirname(os.path.abspath(args.disc))
-        disc = Disc(spec.get("first_play"), spec.get("title_key"))
-        for t in spec.get("titles", []):
-            disc.add_title(os.path.join(base, t["clip"]), fps=_fps(t.get("fps", "24000/1001")),
-                           chapters=t.get("chapters", [0]),
-                           audio=[tuple(a) for a in t.get("audio", [["ac3", 2, "und"]])],
-                           subtitles=t.get("subtitles", []), end=t.get("end"),
-                           default_audio=t.get("default_audio"),
-                           default_subtitle=t.get("default_subtitle"),
-                           prohibit=t.get("prohibit", []))
-        for p in spec.get("playlists", []):
-            disc.add_playlist(p["id"], p["items"], p.get("order", "sequential"), p.get("end"))
-
-        def file(name):
-            return os.path.join(base, name) if name else None
-
-        def buttons(spec_buttons):
-            return [MenuButton(b["id"], int(b["x"]), int(b["y"]), file(b["selected"]),
-                               file(b.get("activated")), file(b.get("normal")), b.get("action"),
-                               dict(b.get("nav", {})), bool(b.get("auto")), b.get("audio"),
-                               b.get("subtitle"), b.get("override")) for b in spec_buttons]
-
-        for n, t in enumerate(spec.get("titles", []), 1):
-            if t.get("popup"):
-                disc.add_popup(n, buttons(t["popup"]["buttons"]), t["popup"].get("default"))
-        for m in spec.get("menus", []):
-            disc.add_menu(m["id"], file(m["background"]), buttons(m["buttons"]),
-                          fps=_fps(m.get("fps", "24000/1001")), default=m.get("default"),
-                          loop=m.get("loop"), end=m.get("end"), prohibit=m.get("prohibit", []),
-                          seconds=m.get("seconds"), music=file(m.get("music")),
-                          loop_point=m.get("loop_point"), still=bool(m.get("still")))
-        res = disc.write(args.out, play_all=spec.get("play_all", True), fast=args.fast)
+        disc, play_all = from_description(spec, os.path.dirname(os.path.abspath(args.disc)))
+        res = disc.write(args.out, play_all=play_all, fast=args.fast)
     except (BdmvError, OSError, KeyError, ValueError) as e:
         print(f"bdmvkit: {getattr(e, 'message', e)}", file=sys.stderr)
         return 1
