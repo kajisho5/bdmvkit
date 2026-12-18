@@ -309,7 +309,57 @@ impl Program {
                 }
             }
         }
+        if self.video != "1080" && self.video != "720" {
+            return bdmv(format!("video {}: a disc is \"1080\" or \"720\"", repr_str(&self.video)));
+        }
+        for t in &self.titles {
+            for c in &t.chapters {
+                if !finite(*c) {
+                    return bdmv(format!("title {}: a chapter at {c} is not a time in seconds", repr_str(&t.id)));
+                }
+            }
+            for lang in t.audio.iter().map(|a| &a.lang).chain(t.subtitles.iter().map(|s| &s.lang)) {
+                if !(lang.len() == 3 && lang.bytes().all(|c| c.is_ascii_alphabetic())) {
+                    return bdmv(format!("title {}: language {} is not a code of three letters (ISO 639-2)",
+                                        repr_str(&t.id), repr_str(lang)));
+                }
+            }
+        }
+        for m in &self.menus {
+            if let Some(d) = truthy(&m.default) {
+                if !m.buttons.iter().any(|b| b.id == d) {
+                    return bdmv(format!("menu {}: its default {} is not one of its buttons", repr_str(&m.id),
+                                        repr_str(d)));
+                }
+            }
+            if let Some(s) = m.still_time.filter(|s| !(0..=0xFFFF).contains(s)) {
+                return bdmv(format!("menu {}: a still time of {s} s is outside 0 to 65535", repr_str(&m.id)));
+            }
+            if let Some(n) = m.loop_.filter(|n| !(0..=0xFFFF_FFFF).contains(n)) {
+                return bdmv(format!("menu {}: a loop count of {n} is outside 0 to 4294967295", repr_str(&m.id)));
+            }
+            if let Some(lp) = m.loop_point.filter(|lp| !finite(*lp)) {
+                return bdmv(format!("menu {}: a loop point at {lp} is not a time in seconds", repr_str(&m.id)));
+            }
+        }
+        for p in &self.playlists {
+            for it in &p.items {
+                if it.first < 1 || it.last.is_some_and(|l| l < it.first) {
+                    let last = it.last.map_or("the end".to_string(), |l| l.to_string());
+                    return bdmv(format!("playlist {}: chapters {} to {last} of title {} are not a range \
+                                         (chapters count from 1)", repr_str(&p.id), it.first, repr_str(&it.title)));
+                }
+            }
+        }
         Ok(())
+    }
+}
+
+/// Whether a time is a number Python can round (not infinity or NaN).
+fn finite(t: Num) -> bool {
+    match t {
+        Num::Int(_) => true,
+        Num::Float(x) => x.is_finite(),
     }
 }
 

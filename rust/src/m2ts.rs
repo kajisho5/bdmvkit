@@ -15,6 +15,9 @@ pub const PMT_PID: i64 = 0x0100;
 /// length check is made on each piece).
 const SCAN_CHUNK: usize = 192 * 8192;
 
+/// A PTS is 33 bits of a 90 kHz clock.
+pub const PTS_WRAP: i64 = 1 << 33;
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ClipScan {
     /// 192-byte source packets
@@ -137,6 +140,11 @@ pub fn scan_m2ts(path: &str, video_pid: i64) -> Result<ClipScan> {
         }
     }
     let step = if span.n > 1 { span.lo2 - span.lo } else { 3003 };
+    if span.hi - span.lo >= PTS_WRAP / 2 || span.hi + step >= PTS_WRAP {
+        // (the times went past 2^33 and started again from 0 within the clip)
+        return bdmv(format!("{path}: its picture times wrap around the 90 kHz clock (2^33); \
+                             the clip information cannot hold them"));
+    }
     Ok(ClipScan {
         packets: spn,
         first_pts: span.lo,

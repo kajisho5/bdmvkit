@@ -22,6 +22,8 @@ Actions are strings:
 """
 
 import dataclasses
+import math
+import re
 
 from .errors import BdmvError
 from .formats import MAX_AUDIO_TRACKS, rate_code
@@ -252,6 +254,42 @@ class Program:
                 if b.transition:
                     raise BdmvError(f"title {t.id!r}: a pop-up menu's button ({b.id!r}) "
                                     "cannot play a transition")
+        if self.video not in ("1080", "720"):
+            raise BdmvError(f"video {self.video!r}: a disc is \"1080\" or \"720\"")
+        for t in self.titles:
+            for c in t.chapters:
+                if not _finite(c):
+                    raise BdmvError(f"title {t.id!r}: a chapter at {c!r} is not a time in seconds")
+            for lang in [a.lang for a in t.audio] + [s.lang for s in t.subtitles]:
+                if not _LANG.fullmatch(lang):
+                    raise BdmvError(f"title {t.id!r}: language {lang!r} is not a code of three "
+                                    "letters (ISO 639-2)")
+        for m in self.menus:
+            if m.default and m.default not in [b.id for b in m.buttons]:
+                raise BdmvError(f"menu {m.id!r}: its default {m.default!r} is not one of its buttons")
+            if m.still_time is not None and not 0 <= m.still_time <= 0xFFFF:
+                raise BdmvError(f"menu {m.id!r}: a still time of {m.still_time} s is outside "
+                                "0 to 65535")
+            if m.loop is not None and not 0 <= m.loop <= 0xFFFFFFFF:
+                raise BdmvError(f"menu {m.id!r}: a loop count of {m.loop} is outside "
+                                "0 to 4294967295")
+            if m.loop_point is not None and not _finite(m.loop_point):
+                raise BdmvError(f"menu {m.id!r}: a loop point at {m.loop_point!r} is not a time "
+                                "in seconds")
+        for p in self.playlists:
+            for it in p.items:
+                if it.first < 1 or (it.last is not None and it.last < it.first):
+                    raise BdmvError(f"playlist {p.id!r}: chapters {it.first} to "
+                                    f"{'the end' if it.last is None else it.last} of title "
+                                    f"{it.title!r} are not a range (chapters count from 1)")
+
+
+_LANG = re.compile(r"[A-Za-z]{3}")
+
+
+def _finite(t):
+    """Whether a time is a number Python can round (not infinity or NaN)."""
+    return not isinstance(t, float) or math.isfinite(t)
 
 
 def transition_key(button):

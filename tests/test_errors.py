@@ -1,0 +1,162 @@
+"""Bad input stops with a BdmvError that says what is wrong (0.11.1), not
+with a raw Python error, and the right answer where there is one: a clip
+used twice can be moved, an empty title id can be a chapter's. Clips are
+made byte by byte (tests/test_rust_parity.py), so no tool is needed."""
+
+import os
+import tempfile
+import unittest
+
+from bdmvkit import BdmvError, hdmv, igs, nav, pgs, program
+from tests.test_rust_parity import clip
+
+
+def title(tid="1", clip_="a.m2ts", **kw):
+    return program.Title(tid, clip_, **kw)
+
+
+def menu(mid="m", clip_="m.m2ts", buttons=("p",), **kw):
+    return program.Menu(mid, clip_, [program.Button(b, "title:1") for b in buttons], **kw)
+
+
+class WriteProgram(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = self.tmp.name
+        for name, data in (("a.m2ts", clip(gops=40, every=7)), ("b.m2ts", clip()), ("m.m2ts", clip(gops=1)),
+                           ("wrap.m2ts", clip(gops=2, start=(1 << 33) - 9000)),
+                           ("atwrap.m2ts", clip(gops=1, start=(1 << 33) - 4 * 3003)),
+                           ("nearwrap.m2ts", clip(gops=1, start=(1 << 33) - 4 * 3003 - 1))):
+            with open(self.path(name), "wb") as f:
+                f.write(data)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def path(self, name):
+        return os.path.join(self.d, name)
+
+    def write(self, titles, move=False, **kw):
+        for t in titles:
+            t.clip = self.path(t.clip)
+        for m in kw.get("menus", []):
+            m.clip = self.path(m.clip)
+        return nav.write_program(program.Program(titles, **kw), self.path("out"), move=move)
+
+    def refused(self, words, titles, **kw):
+        with self.assertRaises(BdmvError) as e:
+            self.write(titles, **kw)
+        self.assertIn(words, e.exception.message)
+        return e.exception.message
+
+    def test_still_time(self):
+        self.refused("a still time of 70000 s is outside 0 to 65535",
+                     [title()], menus=[menu(still_time=70000)])
+        self.refused("a still time of -1 s", [title()], menus=[menu(still_time=-1)])
+        self.write([title()], menus=[menu(still_time=65535)])
+
+    def test_loop_count(self):
+        self.refused("a loop count of -1 is outside 0 to 4294967295", [title()], menus=[menu(loop=-1)])
+        self.refused("a loop count of 4294967296", [title()], menus=[menu(loop=1 << 32)])
+
+    def test_playlist_items(self):
+        t = lambda: [title(chapters=[0, 1, 2]), title("2", "b.m2ts")]          # noqa: E731
+        for first, last, words in ((5, None, "title '2' has 1 chapter(s), so an item cannot start at chapter 5"),
+                                   (1, 3, "title '2' has 1 chapter(s), so an item cannot end at chapter 3"),
+                                   (0, None, "chapters 0 to the end of title '2' are not a range"),
+                                   (1, 0, "chapters 1 to 0 of title '2' are not a range")):
+            self.refused(words, t(), playlists=[program.Playlist("p", [program.PlaylistItem("2", first, last)])])
+
+    def test_times_that_are_not_numbers(self):
+        self.refused("title '1': a chapter at inf is not a time in seconds", [title(chapters=[0, float("inf")])])
+        self.refused("a chapter at nan", [title(chapters=[0, float("nan")])])
+        self.refused("menu 'm': a loop point at inf is not a time in seconds", [title()],
+                     menus=[menu(loop_point=float("inf"), still=False)])
+
+    def test_languages(self):
+        self.refused("language 'j\u00e9n' is not a code of three letters",
+                     [title(subtitles=[program.Subtitle("j\u00e9n")])])
+        self.refused("language 'en' is not a code of three letters",
+                     [title(audio=[program.Audio(0x81, lang="en")])])
+
+    def test_menu_default(self):
+        self.refused("menu 'm': its default 'zz' is not one of its buttons", [title()],
+                     menus=[menu(default="zz")])
+
+    def test_video(self):
+        self.refused("video '2160': a disc is \"1080\" or \"720\"", [title()], video="2160")
+
+    def test_empty_title_id(self):
+        self.write([title(""), title("2", "b.m2ts", end="chapter::1")])
+        with open(self.path("out/BDMV/MovieObject.bdmv"), "rb") as f:
+            self.assertIn(hdmv.jump_title(1), f.read())
+
+    def test_move_a_clip_used_twice(self):
+        self.write([title(), title("2"), title("3", "b.m2ts")], move=True,
+                   menus=[menu(clip_="b.m2ts")])
+        for n in range(1, 5):
+            self.assertTrue(os.path.exists(self.path(f"out/BDMV/STREAM/{n:05d}.m2ts")))
+        self.assertFalse(os.path.exists(self.path("a.m2ts")))
+        self.assertFalse(os.path.exists(self.path("b.m2ts")))
+
+    def test_times_that_wrap(self):
+        for name in ("wrap.m2ts", "atwrap.m2ts"):
+            self.refused("its picture times wrap around the 90 kHz clock", [title(clip_=name)])
+        self.write([title(clip_="nearwrap.m2ts")])
+
+
+def tiny(bid, k):
+    return igs.Button(bid, (k % 30) * 60, (k // 30) * 100, 4, 2, bytes([1, 2, 3, 255]) * 8)
+
+
+class Buttons(unittest.TestCase):
+    def refused(self, words, buttons, frame_rate=1, **kw):
+        with self.assertRaises(BdmvError) as e:
+            igs.ig_stream(buttons, frame_rate, **kw)
+        self.assertIn(words, e.exception.message)
+
+    def test_255_buttons_a_page(self):
+        igs.ig_stream([tiny(f"b{k}", k) for k in range(255)], 1)
+        self.refused("a menu has 256 buttons; a menu page holds at most 255",
+                     [tiny(f"b{k}", k) for k in range(256)])
+
+    def test_numbers(self):
+        b = [tiny("a", 0)]
+        self.refused("a button offset of -5", b, button_offset=-5)
+        self.refused("a menu frame of 70000 x 1080", b, size=(70000, 1080))
+        self.refused("frame rate code 16: a code is 0 to 15", b, frame_rate=16)
+
+
+class Subtitles(unittest.TestCase):
+    def test_colours(self):
+        for bad in ("#FFF", "red", "#GG0000", "+f+f+f", "-1-1-1", "#\u0661\u0662\u0663\u0664\u0665\u0666"):
+            with self.assertRaises(BdmvError) as e:
+                pgs.palette(bad, "#000000")
+            self.assertEqual(e.exception.message, f"{bad!r} is not a colour (#RRGGBB)")
+        self.assertEqual(pgs.palette("#FFFF0080", "000000"), pgs.palette("#FFFF00", "#000000"))
+
+    def test_picture_colours(self):
+        for colours in ([(300, 0, 0, 255)], [(0, 0, 0)], [(0, 0)], [(0, -1, 0, 255)]):
+            with self.assertRaises(BdmvError) as e:
+                pgs.picture_palette(colours)
+            self.assertIn("colour 1 of a picture: a colour is four values", e.exception.message)
+        with self.assertRaises(BdmvError) as e:
+            pgs.picture_palette([(0, 0, 0, 255)] * 256)
+        self.assertIn("a picture has 256 colours; a PGS palette holds 255", e.exception.message)
+
+    def test_frames_and_places(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "x.sup")
+            pic = (bytes(4), 2, 2, 0, 0)
+            with self.assertRaises(BdmvError) as e:
+                pgs.write_sup(out, [(1, 2, pic, pgs.picture_palette([]))], (70000, 2))
+            self.assertIn("a subtitle frame of 70000 x 2", e.exception.message)
+            with self.assertRaises(BdmvError) as e:
+                pgs.write_sup(out, [(1, 2, pic[:3] + (70000, 0), pgs.picture_palette([]))], (320, 180))
+            self.assertIn("a subtitle picture of 2 x 2 at 70000, 0", e.exception.message)
+        with self.assertRaises(BdmvError):
+            pgs.indexed(bytes(16), 0, 4)
+
+
+if __name__ == "__main__":
+    unittest.main()

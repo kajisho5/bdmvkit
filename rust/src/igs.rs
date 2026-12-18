@@ -14,6 +14,10 @@ use crate::py::{self, repr_str};
 
 pub const ICS: u8 = 0x18;
 pub const NO_OBJECT: i64 = 0xFFFF;
+/// A page's buttons: each is a button overlap group of its own here, and a
+/// page counts its groups in number_of_BOGs, an 8-bit field (US 8,849,094
+/// B2, FIG. 26).
+pub const MAX_BUTTONS: usize = 255;
 pub const DIRECTIONS: [&str; 4] = ["up", "down", "left", "right"];
 
 #[derive(Clone, Debug)]
@@ -176,7 +180,16 @@ pub fn ig_stream(buttons: &[Button], o: &Options) -> Result<Vec<u8>> {
             return bdmv("button ids must be unique");
         }
     }
+    if buttons.len() > MAX_BUTTONS {
+        return bdmv(format!("a menu has {} buttons; a menu page holds at most {MAX_BUTTONS}", buttons.len()));
+    }
     let (width, height) = o.size;
+    if !((1..=0xFFFF).contains(&width) && (1..=0xFFFF).contains(&height)) {
+        return bdmv(format!("a menu frame of {width} x {height}: each side is 1 to 65535 pixels"));
+    }
+    if !(0..=15).contains(&o.frame_rate) {
+        return bdmv(format!("frame rate code {}: a code is 0 to 15", o.frame_rate));
+    }
     for b in buttons {
         if b.x < 0 || b.y < 0 || b.x + b.w > width || b.y + b.h > height {
             return bdmv(format!("button {} is not inside the {width} x {height} frame", repr_str(&b.id)));
@@ -199,6 +212,9 @@ pub fn ig_stream(buttons: &[Button], o: &Options) -> Result<Vec<u8>> {
         if !ids.contains(&d) {
             return bdmv(format!("no button {}", repr_str(d)));
         }
+    }
+    if o.button_offset < 0 {
+        return bdmv(format!("a button offset of {}: the number keys start at 1", o.button_offset));
     }
     if o.button_offset + buttons.len() as i64 > 9999 {
         return bdmv("button numbers go up to 9999");

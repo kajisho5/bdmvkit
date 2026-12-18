@@ -9,7 +9,7 @@
 //! where Python's struct.pack, bytes() or int.to_bytes would raise, so does
 //! this.
 
-use crate::errors::{index_error, uncaught, Result};
+use crate::errors::{bdmv, index_error, uncaught, Result};
 use crate::py::{self, Num};
 
 pub const PCS: u8 = 0x16;
@@ -41,11 +41,14 @@ fn step(v: u8) -> u8 {
     ((v as i64 * STEPS / 256).min(STEPS - 1)) as u8
 }
 
-/// '#RRGGBB' -> (r, g, b), as int(s[0:2], 16) reads each pair.
+/// '#RRGGBB' -> (r, g, b); '#RRGGBBAA' is taken too, its opacity left out.
 fn rgb_of(value: &str) -> Result<[i64; 3]> {
-    let s: Vec<char> = value.trim_start_matches('#').chars().collect();
-    let part = |a: usize, b: usize| -> String { s[a.min(s.len())..b.min(s.len())].iter().collect() };
-    Ok([py::int16(&part(0, 2))?, py::int16(&part(2, 4))?, py::int16(&part(4, 6))?])
+    let s = value.trim_start_matches('#');
+    if !((s.len() == 6 || s.len() == 8) && s.bytes().all(|c| c.is_ascii_hexdigit())) {
+        return bdmv(format!("{} is not a colour (#RRGGBB)", py::repr_str(value)));
+    }
+    let part = |a: usize| i64::from_str_radix(&s[a..a + 2], 16).unwrap();
+    Ok([part(0), part(2), part(4)])
 }
 
 /// BT.709, studio range: (Y, Cb, Cr).
@@ -79,14 +82,19 @@ pub fn palette(fill: &str, outline: &str) -> Result<Vec<Entry>> {
 /// Entries for a picture's own colours [(r, g, b, a)]: index k for the
 /// k-th (0 transparent). A colour is a tuple of ints from JSON.
 pub fn picture_palette(colours: &[Vec<i64>]) -> Result<Vec<Entry>> {
+    if colours.len() > 255 {
+        return bdmv(format!("a picture has {} colours; a PGS palette holds 255", colours.len()));
+    }
+    for (k, c) in colours.iter().enumerate() {
+        if c.len() < 4 || !c[..4].iter().all(|v| (0..=255).contains(v)) {
+            return bdmv(format!("colour {} of a picture: a colour is four values (red, green, blue, opacity) \
+                                 from 0 to 255", k + 1));
+        }
+    }
     let mut out = vec![[0, 16, 128, 128, 0]];
     for (k, c) in colours.iter().enumerate() {
-        if c.len() < 3 {
-            return uncaught("ValueError", format!("not enough values to unpack (expected 3, got {})", c.len()));
-        }
         let [y, cb, cr] = ycbcr([c[0] as f64, c[1] as f64, c[2] as f64]);
-        let Some(&a) = c.get(3) else { return uncaught("IndexError", "tuple index out of range") };
-        out.push([k as i64 + 1, y, cr, cb, a]);
+        out.push([k as i64 + 1, y, cr, cb, c[3]]);
     }
     Ok(out)
 }
@@ -151,6 +159,9 @@ fn mask(steps: Vec<u8>, visible: &[u8]) -> Result<Vec<u8>> {
 /// RGBA (white text, black outline) -> the picture cropped to what is
 /// visible, or None for an empty one. H is not used, as in Python.
 pub fn indexed(rgba: &[u8], w_frame: i64) -> Result<Option<Pic>> {
+    if w_frame < 1 {
+        return bdmv(format!("a subtitle frame cannot be {w_frame} pixels wide"));
+    }
     if rgba.len() % 4 == 0 && w_frame > 0 {
         return Ok(indexed_frame(rgba, w_frame as usize));
     }
@@ -375,6 +386,18 @@ fn ticks(t: Num) -> i64 {
 
 /// The stream of `pictures` [(start s, end s, pic or None, entries)].
 pub fn sup(pictures: &[(Num, Num, Option<Pic>, Vec<Entry>)], size: (i64, i64), forced: bool) -> Result<Vec<u8>> {
+    let (w_frame, h_frame) = size;
+    if !((1..=0xFFFF).contains(&w_frame) && (1..=0xFFFF).contains(&h_frame)) {
+        return bdmv(format!("a subtitle frame of {w_frame} x {h_frame}: each side is 1 to 65535 pixels"));
+    }
+    for (_, _, pic, _) in pictures {
+        if let Some(p) = pic {
+            if ![p.w, p.h, p.x, p.y].iter().all(|v| (0..=0xFFFF).contains(v)) {
+                return bdmv(format!("a subtitle picture of {} x {} at {}, {}: a PGS stream places pictures of 0 to \
+                                     65535 pixels at 0 to 65535", p.w, p.h, p.x, p.y));
+            }
+        }
+    }
     let mut data = clear_set(0, size, 0, None)?;
     let mut n = 1;
     for (start, end, pic, entries) in pictures {

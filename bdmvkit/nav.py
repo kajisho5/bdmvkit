@@ -100,7 +100,7 @@ class Navigation:
         self.transitions = p.link_transitions
         titles += [("transition", k, None) for k in range(1, len(self.transitions) + 1)]
         self.titles = titles
-        self.numbers = {f"{k}:{i}" if i else k: n for n, (k, i, _) in enumerate(titles, 1)}
+        self.numbers = {f"{k}:{i}" if i is not None else k: n for n, (k, i, _) in enumerate(titles, 1)}
         chapters = []
         for a in p.actions():           # buttons, end actions, first play ...
             kind, tid, n = parse_action(a)
@@ -141,7 +141,7 @@ class Navigation:
             # that button selected: the menu's object picks it up (objects)
             ids = [b.id for b in self.program.menu(ident).buttons]
             return [move(ENTRY_REG, ids.index(n)), jump_title(self.numbers[f"menu:{ident}"])]
-        key = f"{kind}:{ident}" if ident else kind
+        key = f"{kind}:{ident}" if ident is not None else kind
         return [jump_title(self.numbers[key])] if key in self.numbers else []
 
     def button(self, b):
@@ -329,14 +329,27 @@ def write_program(program, out_dir, move=True):
     program.check()
     p = program
     fps = p.fps or p.titles[0].fps
-    place = shutil.move if move else shutil.copyfile
     for d in DIRS:
         os.makedirs(os.path.join(out_dir, d), exist_ok=True)
+    # a clip used more than once is copied for all but its last use (moved
+    # then, with `move`), and not moved at all when one use is in place
+    sources = [t.clip for t in p.titles] + [m.clip for m in p.menus] + \
+        [p.transitions[key] for key in sorted({key[0] for key in p.link_transitions})]
+    uses = {}
+    for src in sources:
+        uses[os.path.abspath(src)] = uses.get(os.path.abspath(src), 0) + 1
+    in_place = {os.path.abspath(os.path.join(out_dir, "BDMV", "STREAM", f"{k:05d}.m2ts"))
+                for k in range(1, len(sources) + 1)}
 
     def clip(src, name):
         dest = os.path.join(out_dir, "BDMV", "STREAM", f"{name}.m2ts")
-        if os.path.abspath(src) != os.path.abspath(dest):
-            place(src, dest)
+        full = os.path.abspath(src)
+        uses[full] -= 1
+        if full != os.path.abspath(dest):
+            if move and not uses[full] and full not in in_place:
+                shutil.move(src, dest)
+            else:
+                shutil.copyfile(src, dest)
         return dest
 
     pieces, chapters = {}, []
@@ -361,6 +374,13 @@ def write_program(program, out_dir, move=True):
         kind, tid, c = parse_action(a)
         if kind == "chapter" and c > chapters[p.titles.index(p.title(tid))]:
             raise BdmvError(f"{a!r}: title {tid!r} has fewer chapters")
+    for pl in p.playlists:
+        for it in pl.items:
+            n = chapters[p.titles.index(p.title(it.title))]
+            for where, c in (("start", it.first), ("end", it.last)):
+                if c is not None and c > n:
+                    raise BdmvError(f"playlist {pl.id!r}: title {it.title!r} has {n} chapter(s), so "
+                                    f"an item cannot {where} at chapter {c}")
     loops = {}
     for k, m in enumerate(p.menus, len(p.titles) + 1):
         name = f"{k:05d}"
