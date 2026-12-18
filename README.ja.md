@@ -175,6 +175,26 @@ python -m unittest discover -s tests -t .
 
 ファイルのうち内容が決まっているバイトも確かめています。
 
+## Rust 実装（一部）
+
+`rust/` には、bdmvkit の一部を Rust で書いたもう一つの実装があります（標準ライブラリだけで、ほかのクレートは使いません）。bdmvkit 自身の Python のソースから移したもので、oncemore の Rust 移行計画のフェーズ 3 にあたります。まだ一部だけです。入っている部分は全部そろっていてバイト単位で確かめてあり、それ以外は Python だけにあります。
+
+移したもの：クリップの読み戻し（`bdmvkit.m2ts`。クリップ情報とチャプターマークのもとになるキーフレームと映像の範囲を読む `scan_m2ts`、プログラムマップテーブルのストリームを読む `stream_pids`、ストリームの種類を少しずつ読みながらその場で書き換えてセクションの CRC を作り直す `set_stream_types`。Python のコードが出す拒否とエラーもすべて同じです）。
+
+まだ移していないもの：クリップ情報、プレイリスト、`index.bdmv`、`MovieObject.bdmv` とナビゲーション命令（`bdmvkit.clip`、`bdmvkit.playlist`、`bdmvkit.hdmv`、`bdmvkit.nav`、`bdmvkit.program`）、PGS 字幕（`bdmvkit.pgs`）、メニューの Interactive Graphics ストリーム（`bdmvkit.igs`）、それに `bdmvkit.disc`、`bdmvkit.encode`、`bdmvkit.plan` と、`encode`・`build`・`plan` コマンド。
+
+Rust のコマンド `bdmvkit` は、`contract [--json]` と `--version` を Python のコマンドと同じように受け付けます。移した部分には専用のコマンドがあり、`tests/parity_cli.py` が bdmvkit 自身の関数を呼んで同じものを Python で用意しています：`scan CLIP.m2ts [--video-pid N]`、`pids CLIP.m2ts`、`retype CLIP.m2ts PID TYPE [PID TYPE ...] [--chunk BYTES]`。`tests/test_rust_parity.py` は両方を同じ入力で 290 通りのコマンドラインについて動かし（1 バイトずつ組み立てたクリップと、その壊れたもの、bdmvkit が ffmpeg でエンコードしたクリップ：1080p と 1080i、AC-3・LPCM・DTS、32 本の音声トラック、字幕、メニューとポップアップメニュー）、その場で書き換えたクリップ、標準出力、エラーメッセージが同じバイトになることを確かめます。
+
+```sh
+cargo build --release --manifest-path rust/Cargo.toml   # rust/target/release/bdmvkit
+cargo test --manifest-path rust/Cargo.toml
+python rust/tools/bench.py --minutes 3                  # 1 本のクリップで Python と Rust の時間を測る
+```
+
+`rust/tools/bench.py` で測った値（5 回の中央値。Linux x86_64、4 CPU、Intel Xeon @ 2.10GHz、Python 3.13）：20 Mbit/s で 3 分の 1080p クリップ（456 MiB、2,489,696 ソースパケット）の読み取りは Python で 0.40 秒、Rust で 0.12 秒、ストリームの種類の書き換えは 0.74 秒と 0.15 秒でした。Python のコードは PES パケットの始まりのパケットしか見ないので、どちらも時間の多くはファイルの読み込みにかかっています。
+
+PyPI で公開しているのも oncemore が使っているのも、引き続き Python のパッケージです。Rust のクレートは公開していません。
+
 ## 支援する
 
 bdmvkit は無料で、これからも無料です。役に立ったら [GitHub Sponsors](https://github.com/sponsors/kajisho5)（このリポジトリ上部の **Sponsor** ボタン）から開発を支援できます。不具合の報告も同じくらい助かります：[Issues](https://github.com/kajisho5/bdmvkit/issues)。

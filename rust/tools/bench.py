@@ -1,0 +1,102 @@
+"""Time the Python and the Rust implementations on the same clip.
+
+    python rust/tools/bench.py [--minutes 3] [--runs 5] [--bitrate 20000000] [CLIP.m2ts]
+
+Without CLIP, a 1080p clip of the given length is encoded with bdmvkit's own
+encode_clip (ffmpeg and x264, 23.976 fps, AC-3, a key frame a second) at the
+given video bit rate. Each command runs `--runs` times, Python
+(tests/parity_cli.py) and Rust (rust/target/release/bdmvkit) in turn:
+`scan` (m2ts.scan_m2ts: the key frames and the span of the pictures, what
+the clip information and the chapter marks are made from) and `retype`
+(m2ts.set_stream_types over the whole clip, a copy of it, as a disc with a
+DTS-HD track does). The outputs are checked to be the same bytes."""
+
+import argparse
+import os
+import platform
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+
+
+def machine():
+    cpu = platform.processor() or "?"
+    try:
+        for line in open("/proc/cpuinfo"):
+            if line.startswith("model name"):
+                cpu = line.split(":", 1)[1].strip()
+                break
+    except OSError:
+        out = subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True)
+        cpu = out.stdout.strip() or cpu
+    return f"{platform.system()} {platform.machine()}, {os.cpu_count()} CPUs, {cpu}, Python {platform.python_version()}"
+
+
+def timed(cmd, cwd):
+    t = time.perf_counter()
+    out = subprocess.run(cmd, cwd=cwd, check=True, capture_output=True,
+                         env={**os.environ, "PYTHONPATH": str(ROOT)}).stdout
+    return time.perf_counter() - t, out
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("clip", nargs="?")
+    ap.add_argument("--minutes", type=float, default=3)
+    ap.add_argument("--runs", type=int, default=5)
+    ap.add_argument("--bitrate", type=int, default=20_000_000)
+    args = ap.parse_args()
+    subprocess.run(["cargo", "build", "--release", "--quiet", "--manifest-path", str(ROOT / "rust" / "Cargo.toml")],
+                   check=True)
+    rust = [str(ROOT / "rust" / "target" / "release" / "bdmvkit")]
+    python = [sys.executable, str(ROOT / "tests" / "parity_cli.py")]
+    tmp = Path(tempfile.mkdtemp(prefix="bdmvkit-bench-"))
+    try:
+        clip = args.clip
+        if not clip:
+            sys.path.insert(0, str(ROOT))
+            from bdmvkit.encode import encode_clip
+            seconds = int(args.minutes * 60)
+            src = str(tmp / "source.mkv")
+            subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i",
+                            f"testsrc2=size=1920x1080:rate=24000/1001:duration={seconds}", "-f", "lavfi", "-i",
+                            f"sine=f=440:d={seconds}:r=48000", "-c:v", "libx264", "-preset", "ultrafast",
+                            "-crf", "16", "-c:a", "flac", src], check=True)
+            clip = str(tmp / "title.m2ts")
+            encode_clip(src, clip, chapters=list(range(0, seconds, 60)), fast=True, bitrate=args.bitrate)
+            os.remove(src)
+        clip = os.path.abspath(clip)
+        size = os.path.getsize(clip)
+        print(f"machine: {machine()}")
+        print(f"clip: {size / 2**20:.0f} MiB ({size // 192} source packets), {args.runs} runs each\n")
+        print(f"{'command':8} {'python median':>14} {'min':>8} {'rust median':>12} {'min':>8} {'speed-up':>9}")
+        for name in ("scan", "retype"):
+            times = {"python": [], "rust": []}
+            outs = {}
+            for _ in range(args.runs):
+                for impl, cmd in (("python", python), ("rust", rust)):
+                    if name == "scan":
+                        t, out = timed(cmd + ["scan", clip], tmp)
+                    else:
+                        copy = tmp / f"{impl}.m2ts"
+                        shutil.copyfile(clip, copy)
+                        t, out = timed(cmd + ["retype", copy.name, "4352", "134"], tmp)
+                        out = copy.read_bytes()
+                    times[impl].append(t)
+                    outs[impl] = out
+            assert outs["python"] == outs["rust"], name
+            p, r = statistics.median(times["python"]), statistics.median(times["rust"])
+            print(f"{name:8} {p:13.2f}s {min(times['python']):7.2f}s {r:11.2f}s {min(times['rust']):7.2f}s "
+                  f"{p / r:8.1f}x")
+    finally:
+        shutil.rmtree(tmp)
+
+
+if __name__ == "__main__":
+    main()
