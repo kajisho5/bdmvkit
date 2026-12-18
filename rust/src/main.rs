@@ -42,6 +42,8 @@ const USAGES: &[(&str, &str)] = &[
     ("sup", "sup [-h] spec out"),
     ("readsup", "readsup [-h] sup"),
     ("ig", "ig [-h] spec out"),
+    ("encodeclip", "encodeclip [-h] spec"),
+    ("disc", "disc [-h] [--move] [--fast] spec out"),
 ];
 
 fn usage_error(usage: &str, msg: &str) -> ExitCode {
@@ -298,7 +300,8 @@ fn encode_main(args: &[String]) -> ExitCode {
                 out
             }
         };
-        encode::encode_clip(&positional[0], &positional[1], fps, &chapters, values[2].is_some())
+        encode::encode_clip(&positional[0], &positional[1], fps, &chapters, &[encode::AudioTrack::of_source("ac3", 2)],
+                            &[], bdmvkit::formats::MAX_VIDEO_BPS, values[2].is_some(), None)
     };
     match run() {
         Ok(()) => {
@@ -315,7 +318,7 @@ fn build_main(args: &[String]) -> ExitCode {
         Ok(v) => v,
         Err(code) => return code,
     };
-    match build(&positional[0], &positional[1], values[0].is_some()) {
+    match build(&positional[0], &positional[1], false, values[0].is_some()) {
         Ok(text) => {
             println!("{text}");
             ExitCode::SUCCESS
@@ -352,6 +355,8 @@ enum Parsed {
     Sup { spec: String, out: String },
     ReadSup { sup: String },
     Ig { spec: String, out: String },
+    EncodeClip { spec: String },
+    Disc { spec: String, out: String, move_clips: bool, fast: bool },
 }
 
 /// The driver's command line, as its argparse parser reads it.
@@ -361,6 +366,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Parsed, String> {
         "scan" => &["--video-pid"],
         "retype" => &["--chunk"],
         "program" => &["--move"],
+        "disc" => &["--move", "--fast"],
         _ => &[],
     };
     let mut values: Vec<(String, String)> = Vec::new();
@@ -384,9 +390,9 @@ fn parse_args(args: &[String]) -> std::result::Result<Parsed, String> {
         if !options.contains(&name.as_str()) {
             return Err(format!("unrecognized arguments: {a}"));
         }
-        if name == "--move" {
-            if inline.is_some() {
-                return Err(format!("argument --move: ignored explicit argument '{}'", inline.unwrap()));
+        if name == "--move" || name == "--fast" {
+            if let Some(v) = inline {
+                return Err(format!("argument {name}: ignored explicit argument '{v}'"));
             }
             values.push((name, String::new()));
             continue;
@@ -421,16 +427,18 @@ fn parse_args(args: &[String]) -> std::result::Result<Parsed, String> {
                 Ok(Parsed::Pids { clip })
             }
         }
-        "readsup" => {
+        "readsup" | "encodeclip" => {
+            let what = if command == "readsup" { "sup" } else { "spec" };
             if positional.is_empty() {
-                return Err("the following arguments are required: sup".into());
+                return Err(format!("the following arguments are required: {what}"));
             }
             if positional.len() > 1 {
                 return Err(format!("unrecognized arguments: {}", positional[1..].join(" ")));
             }
-            Ok(Parsed::ReadSup { sup: positional.remove(0) })
+            let arg = positional.remove(0);
+            Ok(if command == "readsup" { Parsed::ReadSup { sup: arg } } else { Parsed::EncodeClip { spec: arg } })
         }
-        "program" | "sup" | "ig" => {
+        "program" | "sup" | "ig" | "disc" => {
             if positional.len() < 2 {
                 let missing = if positional.is_empty() { "spec, out" } else { "out" };
                 return Err(format!("the following arguments are required: {missing}"));
@@ -442,6 +450,8 @@ fn parse_args(args: &[String]) -> std::result::Result<Parsed, String> {
             Ok(match command {
                 "sup" => Parsed::Sup { spec, out },
                 "ig" => Parsed::Ig { spec, out },
+                "disc" => Parsed::Disc { spec, out, move_clips: values.iter().any(|(n, _)| n == "--move"),
+                                         fast: values.iter().any(|(n, _)| n == "--fast") },
                 _ => Parsed::Program { spec, out, move_clips: values.iter().any(|(n, _)| n == "--move") },
             })
         }
@@ -746,8 +756,9 @@ fn dirname(p: &str) -> String {
     }
 }
 
-fn build(disc_path: &str, out: &str, fast: bool) -> Result<String> {
+fn build(disc_path: &str, out: &str, move_clips: bool, fast: bool) -> Result<String> {
     let spec = read_json_text(disc_path)?;
+    disc::check_description(&spec)?;
     let base = dirname(&nav::abspath(disc_path));
     // file(name): a path beside the JSON file, or None
     let file = |v: Option<&Json>| -> Result<Option<String>> {
@@ -818,6 +829,7 @@ fn build(disc_path: &str, out: &str, fast: bool) -> Result<String> {
         let default_subtitle = opt_number(get_or(t, "default_subtitle", &Json::Null)?, "default_subtitle")?;
         let prohibit = array(get_or(t, "prohibit", &empty)?, "prohibit")?.iter()
             .map(|s| string(s, "prohibit")).collect::<Result<Vec<_>>>()?;
+        let forced_subtitle = opt_number(get_or(t, "forced_subtitle", &Json::Null)?, "forced_subtitle")?;
         // Disc.add_title's checks, in its order
         if encode::format_of(fps).is_none() {
             return Err(Error::Bdmv(format!("{}/{} fps has no Blu-ray format", fps.0, fps.1)));
@@ -844,7 +856,7 @@ fn build(disc_path: &str, out: &str, fast: bool) -> Result<String> {
             audio.push(TrackSpec { codec, channels: int(&a[1], "channels")?, lang: opt_string(&a[2], "a language")?, rate });
         }
         d.add_title(DiscTitle { clip, fps, chapters, audio, subtitles, end, default_audio: default_audio_track,
-                                default_subtitle, prohibit })?;
+                                default_subtitle, prohibit, forced_subtitle })?;
     }
     for p in array(get_or(&spec, "playlists", &empty)?, "playlists")? {
         let id = string(req(p, "id")?, "id")?;
@@ -904,9 +916,41 @@ fn build(disc_path: &str, out: &str, fast: bool) -> Result<String> {
         })?;
     }
     let play_all = get_or(&spec, "play_all", &Json::Bool(true))?.truthy();
-    let res = d.write(out, false, play_all, fast)?;
+    let res = d.write(out, move_clips, play_all, fast)?;
     let chapters: Vec<String> = res.chapters.iter().map(|c| c.to_string()).collect();
     Ok(format!("{out}: {} title(s), {} menu(s), chapters [{}]", res.titles, res.menus, chapters.join(", ")))
+}
+
+/// The driver's `encodeclip`: encode.encode_clip with every option.
+fn encodeclip(spec_path: &str) -> Result<String> {
+    let spec = read_json(spec_path)?;
+    let source = string(req(&spec, "source")?, "source")?;
+    let out = string(req(&spec, "out")?, "out")?;
+    let fps = match spec.get("fps") {
+        Some(Json::Arr(v)) if v.len() == 2 => (int(&v[0], "fps")?, int(&v[1], "fps")?),
+        Some(_) => return type_error("fps"),
+        None => (24000, 1001),
+    };
+    let chapters = list(&spec, "chapters")?.iter().map(|c| num(c, "chapters").map(|n| n.f()))
+        .collect::<Result<Vec<f64>>>()?;
+    let channels = opt_int(&spec, "channels")?.unwrap_or(2);
+    let tracks = match spec.get("audio") {
+        None => vec![encode::AudioTrack::of_source("ac3", channels)],
+        Some(Json::Str(codec)) => vec![encode::AudioTrack::of_source(codec, channels)],
+        Some(Json::Arr(a)) => a.iter().map(|t| Ok(encode::AudioTrack {
+            source: opt_str(t, "source")?,
+            codec: opt_str(t, "codec")?.unwrap_or_else(|| "ac3".into()),
+            channels: opt_int(t, "channels")?.unwrap_or(2),
+            stream: opt_int(t, "stream")?.unwrap_or(0),
+            bitrate: opt_int(t, "bitrate")?,
+        })).collect::<Result<Vec<_>>>()?,
+        Some(_) => return type_error("audio"),
+    };
+    let bitrate = opt(&spec, "bitrate").map(|b| num(b, "bitrate")).transpose()?;
+    encode::encode_clip(&source, &out, fps, &chapters, &tracks, &strings(&spec, "sups")?,
+                        opt_int(&spec, "max_bps")?.unwrap_or(bdmvkit::formats::MAX_VIDEO_BPS),
+                        flag(&spec, "fast", false), bitrate)?;
+    Ok(out)
 }
 
 fn read_json(path: &str) -> Result<Json> {
@@ -1074,6 +1118,8 @@ fn main() -> ExitCode {
         Parsed::Sup { spec, out } => sup(&spec, &out),
         Parsed::ReadSup { sup } => readsup(&sup),
         Parsed::Ig { spec, out } => ig(&spec, &out),
+        Parsed::EncodeClip { spec } => encodeclip(&spec),
+        Parsed::Disc { spec, out, move_clips, fast } => build(&spec, &out, move_clips, fast),
     };
     match result {
         Ok(text) => {

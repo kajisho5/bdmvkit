@@ -6,7 +6,7 @@ use std::process::{Command, Stdio};
 use crate::errors::{bdmv, os_error, Error, Result};
 use crate::formats::{AUDIO_PID, CODING_IG, IG_PID, MAX_VIDEO_BPS, PG_PID, PMT_PID, VIDEO_PID};
 use crate::m2ts;
-use crate::py::{self, parse_float, strip};
+use crate::py::{self, parse_float, strip, Num};
 
 pub const WIDTH: i64 = 1920;
 pub const HEIGHT: i64 = 1080;
@@ -82,7 +82,7 @@ fn fixed(x: f64, n: usize) -> String {
 }
 
 /// encode.video_args
-pub fn video_args(fps: (i64, i64), max_bps: i64, fast: bool, keys: &[f64], bitrate: Option<f64>) -> Result<Vec<String>> {
+pub fn video_args(fps: (i64, i64), max_bps: i64, fast: bool, keys: &[f64], bitrate: Option<Num>) -> Result<Vec<String>> {
     let Some((format, _)) = format_of(fps) else {
         let all: Vec<String> = FORMATS.iter().map(|f| format!("{}/{}", f.0 .0, f.0 .1)).collect();
         return bdmv(format!("{}/{} fps has no Blu-ray format (use one of {})", fps.0, fps.1, all.join(", ")));
@@ -93,12 +93,15 @@ pub fn video_args(fps: (i64, i64), max_bps: i64, fast: bool, keys: &[f64], bitra
         x264 += ":fake-interlaced=1:pic-struct=1";
     }
     if let Some(b) = bitrate {
-        if !(0.0 < b && b <= max_bps as f64) {
-            return bdmv(format!("a video bit rate of {} bit/s is outside 1 to {max_bps}", py::float_repr(b)));
+        if !(0.0 < b.f() && b.f() <= max_bps as f64) {
+            return bdmv(format!("a video bit rate of {b} bit/s is outside 1 to {max_bps}"));
         }
     }
     let rate = match bitrate {
-        Some(b) if b != 0.0 => vec!["-b:v".to_string(), (b.trunc() as i64).to_string()],
+        Some(b) if b.f() != 0.0 => vec!["-b:v".to_string(), match b {
+            Num::Int(i) => i.to_string(),
+            Num::Float(x) => (x.trunc() as i64).to_string(),
+        }],
         _ => s(&["-crf", if fast { "24" } else { "19" }]),
     };
     let mut args = s(&["-c:v", "libx264", "-preset", if fast { "ultrafast" } else { "medium" }]);
@@ -130,31 +133,111 @@ pub fn fit_filter(fps: (i64, i64)) -> String {
              setsar=1,fps={}/{}", fps.0, fps.1)
 }
 
-/// encode.encode_clip as the command calls it: one AC-3 stereo track of
-/// the source's first audio stream (or silence), key frames at `chapters`.
-pub fn encode_clip(source: &str, out: &str, fps: (i64, i64), chapters: &[f64], fast: bool) -> Result<()> {
+/// encode.AudioTrack: the audio stream `stream` of `source` (None: the
+/// video file itself), encoded as `codec` ("ac3", "lpcm" or "copy").
+#[derive(Clone, Debug)]
+pub struct AudioTrack {
+    pub source: Option<String>,
+    pub codec: String,
+    pub channels: i64,
+    pub stream: i64,
+    pub bitrate: Option<i64>,
+}
+
+impl AudioTrack {
+    /// encode_clip's `audio` given as a codec: one track of the source's first audio stream.
+    pub fn of_source(codec: &str, channels: i64) -> AudioTrack {
+        AudioTrack { source: None, codec: codec.into(), channels, stream: 0, bitrate: None }
+    }
+}
+
+/// encode.audio_args: options for audio output stream k.
+pub fn audio_args(codec: &str, channels: i64, k: usize, bitrate: Option<i64>) -> Result<Vec<String>> {
+    match codec {
+        "copy" => Ok(vec![format!("-c:a:{k}"), "copy".into()]),
+        "lpcm" => Ok(vec![format!("-c:a:{k}"), "pcm_bluray".into(), format!("-sample_fmt:a:{k}"), "s16".into(),
+                          format!("-ar:a:{k}"), "48000".into(), format!("-ac:a:{k}"), "2".into()]),
+        "ac3" => {
+            let bitrate = bitrate.filter(|b| *b != 0).unwrap_or(if channels > 2 { 448000 } else { 192000 });
+            Ok(vec![format!("-c:a:{k}"), "ac3".into(), format!("-b:a:{k}"), bitrate.to_string(),
+                    format!("-ar:a:{k}"), "48000".into(), format!("-ac:a:{k}"), channels.to_string()])
+        }
+        _ => bdmv(format!("unknown audio codec {} (ac3, lpcm or copy)", py::repr_str(codec))),
+    }
+}
+
+/// encode.encode_clip: `source` encoded into the Blu-ray clip `out`, with
+/// `tracks` as its sound (silence for a file without sound), key frames at
+/// `chapters`, the PGS streams `sups` muxed in, and an average video bit
+/// rate `bitrate` instead of constant quality.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_clip(source: &str, out: &str, fps: (i64, i64), chapters: &[f64], tracks: &[AudioTrack],
+                   sups: &[String], max_bps: i64, fast: bool, bitrate: Option<Num>) -> Result<()> {
     let Some(ffmpeg) = which("ffmpeg") else { return bdmv("encoding needs ffmpeg (with libx264)") };
+    if tracks.is_empty() {
+        return bdmv("a clip needs at least one audio track");
+    }
     let mut cmd = vec![ffmpeg.clone()];
     cmd.extend(s(&["-hide_banner", "-nostdin", "-v", "error", "-y", "-i", source]));
+    // file (None: source, Some(""): silence) -> input number
+    let mut inputs: Vec<(Option<String>, usize)> = vec![(None, 0)];
+    let mut input_of = |cmd: &mut Vec<String>, key: Option<String>, args: Vec<String>| -> usize {
+        if let Some((_, n)) = inputs.iter().find(|(k, _)| *k == key) {
+            return *n;
+        }
+        let n = cmd.iter().filter(|a| *a == "-i").count();
+        inputs.push((key, n));
+        cmd.extend(args);
+        n
+    };
     let mut graph = vec![format!("[0:v:0]{}[v]", fit_filter(fps))];
     let mut sound = Vec::new();
-    if !has_audio(source, &ffmpeg, 0)? {
-        let n = cmd.iter().filter(|a| *a == "-i").count();
-        cmd.extend(s(&["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]));
-        sound.extend(["-map".to_string(), format!("{n}:a:0")]);
-    } else {
-        // padded with silence: the picture alone decides where the clip ends
-        graph.push("[0:a:0]apad[a0]".into());
-        sound.extend(s(&["-map", "[a0]"]));
+    let mut codecs = Vec::new();
+    for (k, tr) in tracks.iter().enumerate() {
+        // tr.source or source
+        let file = tr.source.as_deref().filter(|f| !f.is_empty()).unwrap_or(source);
+        if !has_audio(file, &ffmpeg, tr.stream)? {
+            if tr.codec == "copy" {
+                return bdmv(format!("{file} has no audio stream {} to copy", tr.stream));
+            }
+            let n = input_of(&mut cmd, Some(String::new()),
+                             s(&["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=48000"]));
+            sound.extend(["-map".to_string(), format!("{n}:a:0")]);
+        } else {
+            let args = vec!["-i".to_string(), tr.source.clone().unwrap_or_else(|| "None".into())];
+            let n = input_of(&mut cmd, tr.source.clone(), args);
+            if tr.codec == "copy" {
+                sound.extend(["-map".to_string(), format!("{n}:a:{}", tr.stream)]);
+            } else {
+                // padded with silence: the picture alone decides where the clip ends
+                graph.push(format!("[{n}:a:{}]apad[a{k}]", tr.stream));
+                sound.extend(["-map".to_string(), format!("[a{k}]")]);
+            }
+        }
+        codecs.extend(audio_args(&tr.codec, tr.channels, k, tr.bitrate)?);
     }
-    let codecs = ac3_args(2, 0);
+    let first_sup = cmd.iter().filter(|a| *a == "-i").count();
+    for sup in sups {
+        cmd.extend(["-i".to_string(), sup.clone()]);
+    }
     cmd.extend(["-filter_complex".to_string(), graph.join(";"), "-map".into(), "[v]".into()]);
     cmd.extend(sound);
+    for k in 0..sups.len() {
+        cmd.extend(["-map".to_string(), format!("{}:s:0", first_sup + k)]);
+    }
     let keys: Vec<f64> = chapters.iter().copied().filter(|t| *t > 0.0).collect();
-    cmd.extend(video_args(fps, MAX_VIDEO_BPS, fast, &keys, None)?);
+    cmd.extend(video_args(fps, max_bps, fast, &keys, bitrate)?);
     cmd.extend(codecs);
-    cmd.extend(["-streamid".to_string(), format!("0:{VIDEO_PID}"), "-streamid".into(), format!("1:{AUDIO_PID}")]);
-    let _ = PG_PID;
+    if !sups.is_empty() {
+        cmd.extend(s(&["-c:s", "copy"]));
+    }
+    cmd.extend(["-streamid".to_string(), format!("0:{VIDEO_PID}")]);
+    for k in 0..tracks.len() {
+        cmd.extend(["-streamid".to_string(), format!("{}:{}", 1 + k, AUDIO_PID as usize + k)]);
+    }
+    for k in 0..sups.len() {
+        cmd.extend(["-streamid".to_string(), format!("{}:{}", 1 + tracks.len() + k, PG_PID as usize + k)]);
+    }
     cmd.extend(["-t".to_string(), fixed(duration(source, &ffmpeg)?, 3)]);
     cmd.extend(s(&["-f", "mpegts", "-mpegts_m2ts_mode", "1", "-mpegts_pmt_start_pid"]));
     cmd.extend([PMT_PID.to_string(), out.to_string()]);

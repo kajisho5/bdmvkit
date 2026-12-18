@@ -14,6 +14,7 @@ import textwrap
 import unittest
 
 from bdmvkit import BdmvError, hdmv, igs, nav, pgs, program
+from bdmvkit.disc import from_description
 from tests.test_rust_parity import ENCODE_OK, ROOT, clip
 
 
@@ -166,6 +167,60 @@ class Subtitles(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DiscDescription(unittest.TestCase):
+    """A disc description (build's JSON) of the wrong types is refused with
+    a BdmvError naming the value, before anything is read (0.11.3)."""
+
+    def refused(self, spec, message):
+        with self.assertRaises(BdmvError) as e:
+            from_description(spec, "/nowhere")
+        self.assertEqual(str(e.exception), message)
+
+    def test_wrong_types(self):
+        btn = {"id": "a", "x": 0, "y": 0, "selected": "a.png"}
+        for spec, message in (
+                ([], "the disc description must be an object, not a list"),
+                ({"titles": "a.m2ts"}, "the disc description: titles must be a list, not a string"),
+                ({"titles": [{"clip": "a.m2ts", "chapters": [0, "60"]}]},
+                 "the disc description: titles[0].chapters[1] must be a number, not a string"),
+                ({"titles": [{"clip": "a.m2ts", "audio": ["ac3"]}]},
+                 "the disc description: titles[0].audio[0] must be [codec, channels, language] or "
+                 "[codec, channels, language, rate], not a string"),
+                ({"titles": [{"clip": "a.m2ts", "audio": [["ac3", 2]]}]},
+                 "the disc description: titles[0].audio[0] must be [codec, channels, language] or "
+                 "[codec, channels, language, rate], not a list of 2 values"),
+                ({"titles": [{"clip": "a.m2ts", "default_audio": 1.0}]},
+                 "the disc description: titles[0].default_audio must be a whole number, not a number"),
+                ({"titles": [{"clip": "a.m2ts", "popup": [btn]}]},
+                 "the disc description: titles[0].popup must be an object, not a list of 1 value"),
+                ({"playlists": [{"id": "p", "items": [True]}]},
+                 "the disc description: playlists[0].items[0] must be a title number or "
+                 "[title, first chapter, last chapter], not true or false"),
+                ({"menus": [{"id": "m", "background": "", "buttons": [btn]}]},
+                 "the disc description: menus[0].background must be a file name, not an empty string"),
+                ({"menus": [{"id": "m", "background": "m.png", "buttons": [{**btn, "nav": {"up": 1}}]}]},
+                 "the disc description: menus[0].buttons[0].nav must be an object of button ids, "
+                 "not an object")):
+            with self.subTest(spec=spec):
+                self.refused(spec, message)
+
+    def test_forced_subtitle(self):
+        disc, play_all = from_description({"titles": [{"clip": "a.m2ts", "subtitles": ["en", "ja"],
+                                                        "forced_subtitle": 2}], "play_all": 0}, "/b")
+        self.assertEqual(disc.titles[0].forced_subtitle, 2)
+        self.assertEqual([s.forced for s in disc.program().titles[0].subtitles], [False, True])
+        self.assertFalse(play_all)
+
+    def test_the_command(self):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "disc.json"), "w") as f:
+                f.write('{"titles": [{"clip": "a.m2ts", "prohibit": "menu"}]}')
+            p = subprocess.run([sys.executable, "-m", "bdmvkit", "build", "disc.json", "out"], cwd=d,
+                               capture_output=True, text=True, env={**os.environ, "PYTHONPATH": str(ROOT)})
+        self.assertEqual((p.returncode, p.stderr), (1, "bdmvkit: the disc description: titles[0].prohibit "
+                                                       "must be a list, not a string\n"))
 
 
 @unittest.skipUnless(ENCODE_OK and shutil.which("ffprobe"), "needs ffmpeg with libx264")
