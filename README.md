@@ -312,26 +312,32 @@ Ported: reading a clip back (`bdmvkit.m2ts`: `scan_m2ts`, the key frames
 and the span of the pictures that the clip information and the chapter
 marks are made from; `stream_pids`, the streams of the program map table;
 `set_stream_types`, the streams retyped in place a piece at a time, with
-the section CRC made again; with every refusal and error of the Python
-code).
+the section CRC made again), and the disc's navigation from a program
+(`bdmvkit.nav.write_program` with what it uses: `bdmvkit.program`, the
+titles, playlists, menus and their checks; `bdmvkit.clip`, the clip
+information with its EP map; `bdmvkit.playlist`, the playlists with their
+chapter marks and stream tables; `bdmvkit.hdmv`, the navigation commands,
+`index.bdmv` and `MovieObject.bdmv`; `bdmvkit.uops` and
+`bdmvkit.formats`), with every refusal and error of the Python code.
 
-Not ported yet: the clip information, playlists, `index.bdmv`,
-`MovieObject.bdmv` and the navigation commands (`bdmvkit.clip`,
-`bdmvkit.playlist`, `bdmvkit.hdmv`, `bdmvkit.nav`, `bdmvkit.program`),
-PGS subtitles (`bdmvkit.pgs`), the Interactive Graphics streams of menus
-(`bdmvkit.igs`), and `bdmvkit.disc`, `bdmvkit.encode` and `bdmvkit.plan`
-with the `encode`, `build` and `plan` commands.
+Not ported yet: PGS subtitles (`bdmvkit.pgs`), the Interactive Graphics
+streams of menus (`bdmvkit.igs`), and `bdmvkit.disc`, `bdmvkit.encode` and
+`bdmvkit.plan` with the `encode`, `build` and `plan` commands.
 
 The Rust command `bdmvkit` takes `contract [--json]` and `--version` as
 the Python command does, and commands for the ported layers, which
 `tests/parity_cli.py` gives in Python by calling bdmvkit's own functions:
-`scan CLIP.m2ts [--video-pid N]`, `pids CLIP.m2ts` and `retype CLIP.m2ts
-PID TYPE [PID TYPE ...] [--chunk BYTES]`. `tests/test_rust_parity.py` runs
-both on the same inputs, 290 command lines (clips made byte by byte,
-broken ones among them, and clips encoded by bdmvkit with ffmpeg: 1080p
-and 1080i, AC-3, LPCM and DTS, 32 sound tracks, subtitles, a menu and a
-pop-up menu), and checks that they give the same bytes: the clips changed
-in place, standard output and the error messages.
+`scan CLIP.m2ts [--video-pid N]`, `pids CLIP.m2ts`, `retype CLIP.m2ts
+PID TYPE [PID TYPE ...] [--chunk BYTES]` and `program SPEC.json OUT
+[--move]` (a program written as JSON, its clips copied or moved into
+`OUT/BDMV`). `tests/test_rust_parity.py` runs both on the same inputs, 462
+command lines (clips made byte by byte, broken ones among them, and clips
+encoded by bdmvkit with ffmpeg: 1080p and 1080i, AC-3, LPCM and DTS, 32
+sound tracks, subtitles, a menu and a pop-up menu; programs with titles,
+chapters, playlists in order, random and shuffled, still and moving menus,
+pop-up menus, transitions and every refusal of the checks), and checks
+that they give the same bytes: every file written or changed, standard
+output and the error messages.
 
 ```sh
 cargo build --release --manifest-path rust/Cargo.toml   # rust/target/release/bdmvkit
@@ -340,11 +346,12 @@ python rust/tools/bench.py --minutes 3                  # Python and Rust timed 
 ```
 
 Measured with `rust/tools/bench.py` (median of 5 runs; Linux x86_64, 4
-CPUs, Intel Xeon @ 2.10GHz, Python 3.13): a 3-minute 1080p clip at 20
-Mbit/s (456 MiB, 2,489,696 source packets) is scanned in 0.40 s by Python
-and 0.12 s by Rust, and retyped in 0.74 s and 0.15 s. The Python code looks
-only at the packets that start a PES packet, so both spend much of their
-time reading the file.
+CPUs, Intel Xeon @ 2.10GHz, Python 3.13): on a 3-minute 1080p clip at 20
+Mbit/s (456 MiB, 2,489,792 source packets), `scan` takes 0.39 s in Python
+and 0.11 s in Rust, `retype` 0.73 s and 0.15 s, and `program` (one title
+with a chapter a minute, the clip moved into place) 0.34 s and 0.10 s. The
+Python code looks only at the packets that start a PES packet, so both
+spend much of their time reading the file.
 
 The Python package is still the one released to PyPI and the one oncemore
 uses; the Rust crate is not published.

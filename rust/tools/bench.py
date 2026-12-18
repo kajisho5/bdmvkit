@@ -9,9 +9,13 @@ given video bit rate. Each command runs `--runs` times, Python
 `scan` (m2ts.scan_m2ts: the key frames and the span of the pictures, what
 the clip information and the chapter marks are made from) and `retype`
 (m2ts.set_stream_types over the whole clip, a copy of it, as a disc with a
-DTS-HD track does). The outputs are checked to be the same bytes."""
+DTS-HD track does) and `program` (nav.write_program: one title of the clip
+with a chapter a minute and an AC-3 track, the clip moved into place by a
+hard link's rename, so what is timed is the scan and the navigation files).
+The outputs are checked to be the same bytes."""
 
 import argparse
+import json
 import os
 import platform
 import shutil
@@ -76,13 +80,28 @@ def main():
         print(f"machine: {machine()}")
         print(f"clip: {size / 2**20:.0f} MiB ({size // 192} source packets), {args.runs} runs each\n")
         print(f"{'command':8} {'python median':>14} {'min':>8} {'rust median':>12} {'min':>8} {'speed-up':>9}")
-        for name in ("scan", "retype"):
+        scan = dict(line.split(" ", 1) for line in timed(rust + ["scan", clip], tmp)[1].decode().splitlines()[:3])
+        seconds = int((int(scan["end_pts"]) - int(scan["first_pts"])) / 90000)
+        spec = {"titles": [{"id": "1", "clip": "t.m2ts", "chapters": list(range(0, max(seconds, 1), 60)),
+                            "audio": [{"coding": 0x81, "lang": "eng"}]}]}
+        (tmp / "spec.json").write_text(json.dumps(spec))
+        for name in ("scan", "retype", "program"):
             times = {"python": [], "rust": []}
             outs = {}
             for _ in range(args.runs):
                 for impl, cmd in (("python", python), ("rust", rust)):
                     if name == "scan":
                         t, out = timed(cmd + ["scan", clip], tmp)
+                    elif name == "program":
+                        out_dir = tmp / f"out-{impl}"
+                        shutil.rmtree(out_dir, ignore_errors=True)
+                        if os.path.exists(tmp / "t.m2ts"):
+                            os.remove(tmp / "t.m2ts")
+                        os.link(clip, tmp / "t.m2ts")
+                        t, out = timed(cmd + ["program", "spec.json", out_dir.name, "--move"], tmp)
+                        out = out + b"".join(p.relative_to(out_dir).as_posix().encode() + b"\0" + p.read_bytes()
+                                             for p in sorted(out_dir.rglob("*"))
+                                             if p.is_file() and p.suffix != ".m2ts")
                     else:
                         copy = tmp / f"{impl}.m2ts"
                         shutil.copyfile(clip, copy)

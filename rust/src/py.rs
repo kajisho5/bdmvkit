@@ -216,3 +216,38 @@ mod tests {
         assert_eq!(b, [0, 0x12, 0x34, 0]);
     }
 }
+
+/// struct.pack(">B", v)
+pub fn u8_of(v: i64) -> Result<u8> {
+    if !(0..=0xFF).contains(&v) {
+        return uncaught("struct.error", "'B' format requires 0 <= number <= 255");
+    }
+    Ok(v as u8)
+}
+
+/// int(text) of a str, as Python reads it in base 10 (a sign, underscores
+/// between digits, white space around), or the ValueError it raises.
+pub fn int_of(text: &str) -> Result<i64> {
+    match parse_int(text) {
+        Some(v) => Ok(v),
+        None => uncaught("ValueError", format!("invalid literal for int() with base 10: {}", repr_str(text))),
+    }
+}
+
+pub fn parse_int(text: &str) -> Option<i64> {
+    let t = text.trim();
+    let (neg, digits) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') || digits.contains("__") {
+        return None;
+    }
+    let clean: String = digits.chars().filter(|c| *c != '_').collect();
+    if !clean.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let v: i64 = clean.parse().ok()?;
+    Some(if neg { -v } else { v })
+}

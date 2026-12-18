@@ -4,13 +4,17 @@ The test builds the Rust command with cargo, then runs it and the Python
 driver (tests/parity_cli.py, which calls bdmvkit's own functions) on the
 same command lines, each in its own empty folder, and compares everything
 they give back: the exit status, standard output and standard error as
-bytes, and every file written or changed (a clip retyped in place).
+bytes, and every file written or changed (a clip retyped in place, a
+disc's BDMV folder).
 `contract` and `--version` are compared with `python -m bdmvkit` itself.
 
 What is ported, and so compared: reading a BDAV transport stream back
 (bdmvkit.m2ts: scan_m2ts, the key frames and the span of the pictures;
 stream_pids, the program map table; set_stream_types, its streams retyped
-in place, a piece at a time, with the section CRC made again).
+in place, a piece at a time, with the section CRC made again) and the
+navigation of a disc (bdmvkit.nav.write_program, with bdmvkit.program,
+clip, playlist, hdmv, uops and formats: clip information, playlists,
+index.bdmv and MovieObject.bdmv, from a program given as JSON).
 
 The inputs: clips made byte by byte (key frames, pictures out of order,
 PES packets without a time, adaptation fields, program map tables over
@@ -19,11 +23,14 @@ transport error bits) and broken ones (a length that is not 192 x n, lost
 sync, no key frames, no program map table, a pointer field or a section
 that runs past its packet), and, where ffmpeg with libx264 is installed,
 clips encoded by bdmvkit itself (1080p and 1080i, AC-3, LPCM and DTS, 32
-sound tracks, subtitles, a menu's and a pop-up menu's buttons).
+sound tracks, subtitles, a menu's and a pop-up menu's buttons); programs
+over those clips (titles, chapters, playlists, menus, pop-up menus,
+transitions) and the refusals of their checks.
 
 Where Python stops with a traceback (an exception the driver does not
 catch), the Rust command prints a stand-in; there only the traceback's last
-line is compared. Help text and argparse's own errors differ between Python
+line is compared (Python 3.11's words for a struct range error read as
+the newer ones, OLDER_WORDS). Help text and argparse's own errors differ between Python
 versions: there only the exit status is compared. The synthetic cases need
 cargo alone; the ffmpeg cases are skipped without ffmpeg (CI on Ubuntu
 installs it and fails on any skip).
@@ -62,6 +69,12 @@ def setUpModule():
             BIN = msg["executable"]
     if not BIN:
         raise RuntimeError("cargo built no bdmvkit executable")
+
+
+# Python 3.11 words some struct range errors differently from 3.12 and later,
+# whose words the Rust stand-in prints: the older line is read as the newer.
+OLDER_WORDS = {b"struct.error: argument out of range":
+               b"struct.error: 'I' format requires 0 <= number <= 4294967295"}
 
 
 class Case:
@@ -109,7 +122,8 @@ class Parity(unittest.TestCase):
         self.assertEqual(rs.stdout, py.stdout, f"{name}: standard output")
         if py.stderr.startswith(b"Traceback (most recent call last):"):
             self.assertTrue(rs.stderr.startswith(b"Traceback (most recent call last):"), f"{name}: {rs.stderr!r}")
-            self.assertEqual(rs.stderr.splitlines()[-1], py.stderr.splitlines()[-1], f"{name}: the exception")
+            last = py.stderr.splitlines()[-1]
+            self.assertEqual(rs.stderr.splitlines()[-1], OLDER_WORDS.get(last, last), f"{name}: the exception")
         else:
             self.assertEqual(rs.stderr, py.stderr, f"{name}: standard error")
         self.assertEqual(sorted(rs_files), sorted(py_files), f"{name}: the files")
@@ -287,6 +301,8 @@ def synthetic_fixtures(fx):
     # a continuation before any start, and one with no payload
     files["pmtorphan.m2ts"] = long_pmt[192:384] + packet(0x0100, b"", adaptation=b"\x00" * 183) + base
     files["pmtunaligned.m2ts"] = b"\x47\x01\x00" + base[:-3]
+    dts = [(0x1B, 0x1011, b""), (0x82, 0x1100, b""), (0x85, 0x1101, b""), (0x81, 0x1102, b"")]
+    files["dts.m2ts"] = clip(gops=8, pmt=pmt_packets(pmt_section(dts)), every=3)
     for name, data in files.items():
         (fx / name).write_bytes(data)
     return sorted(files)
@@ -330,8 +346,224 @@ def synthetic_cases(fx, names):
     for argv in (["scan"], ["scan", "a", "b"], ["scan", "--bogus", "a"], ["scan", "a", "--video-pid"],
                  ["scan", "a", "--video-pid", "x"], ["pids"], ["pids", "a", "b"], ["retype"], ["retype", "a"],
                  ["retype", "a", "1", "x"], ["retype", "a", "1", "--chunk"], ["scan", "-h"], ["pids", "--help"],
-                 ["retype", "-h"], ["retype", "a", "1", "-2"], ["scan", "--", "-a"]):
+                 ["retype", "-h"], ["retype", "a", "1", "-2"], ["scan", "--", "-a"], ["program"], ["program", "a"],
+                 ["program", "a", "b", "c"], ["program", "a", "b", "--move=1"], ["program", "-h"],
+                 ["program", "--move", "a", "b", "--bogus"]):
         yield f"argv {' '.join(argv)}", Case(argv, status_only=True)
+
+
+AC3, LPCM, DTS, DTSHD, DTSHD_MA = 0x81, 0x80, 0x82, 0x85, 0x86
+
+
+def prog(clips, titles, **spec):
+    """A `program` case: the Program as spec.json, its clips copied into the
+    run's folder, written into out/."""
+    files = {name: path for name, path in clips.items()}
+    files["spec.json"] = json.dumps({"titles": titles, **spec}).encode()
+    return Case(["program", "spec.json", "out"], files)
+
+
+def T(tid, clip="a.m2ts", **kw):
+    return {"id": tid, "clip": clip, **kw}
+
+
+def B(bid, action=None, **kw):
+    return {"id": bid, "action": action, **kw}
+
+
+def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
+    """write_program over a disc of every kind of thing, and its refusals.
+    clips: {name in the run's folder: source path} for a.m2ts (a long
+    clip), b.m2ts, m.m2ts (a menu's), n.m2ts, t.m2ts (a transition) and
+    d.m2ts (DTS tracks 0x82 and 0x85, then AC-3)."""
+    clips = clips or {"a.m2ts": fx / "long.m2ts", "b.m2ts": fx / "c.m2ts", "m.m2ts": fx / "one.m2ts",
+                      "n.m2ts": fx / "keysonly.m2ts", "t.m2ts": fx / "c.m2ts", "d.m2ts": fx / "dts.m2ts"}
+    ac3 = {"coding": AC3, "lang": "eng"}
+    a = T("1", chapters=list(chapters), audio=[ac3, {"coding": LPCM, "lang": "jpn", "channels": 6}],
+          subtitles=[{"lang": "eng"}, {"lang": "jpn", "default": True}], end="menu:main")
+    b = T("2", "b.m2ts", audio=[ac3], end="title:1", prohibit=["next", "fast_forward", "menu"])
+    menu = {"id": "main", "clip": "m.m2ts", "buttons": [B("play", "title:1"), B("two", "title:2"),
+                                                          B("c3", "chapter:1:3"), B("pl", "playlist:p"),
+                                                          B("all", "playall"), B("ja", "title:1", audio=2, subtitle=0),
+                                                          B("sub", "subtitle:2"), B("off", "subtitle:off"),
+                                                          B("aud", "audio:2"), B("other", "menu:extra:back"),
+                                                          B("stop", "stop"), B("last", "lastmenu")]}
+    extra = {"id": "extra", "clip": "n.m2ts", "buttons": [B("back", "menu:main"), B("res", "resume"),
+                                                          B("x", "title:2", override="menu:extra")],
+             "default": "res", "loop": 3, "end": "menu:main", "still_time": 4, "prohibit": ["title"]}
+    pl = {"id": "p", "items": [{"title": "2"}, {"title": "1", "first": 2, "last": 3}], "end": "lastmenu"}
+    full = dict(titles=[a, b], menus=[menu, extra], playlists=[pl])
+    yield "program, one title", prog(clips, [T("1")])
+    yield "program, one title, moved", Case(["program", "spec.json", "out", "--move"], prog(clips, [T("1")]).files)
+    yield "program, two titles", prog(clips, [{**a, "end": None}, {**b, "end": None}])
+    yield "program, a disc of everything", prog(clips, **full)
+    yield "program, a disc of everything, moved", Case(["program", "spec.json", "out", "--move"],
+                                                       prog(clips, **full).files)
+    for order in ("random", "shuffle"):
+        yield f"program, a {order} playlist", prog(clips, [a, b], menus=[menu, extra],
+                                                   playlists=[{**pl, "order": order}, {"id": "q", "items": [
+                                                       {"title": "1"}, {"title": "2"}, {"title": "1", "first": 3}],
+                                                       "order": order}])
+    yield "program, first play and Top Menu", prog(clips, [a, b], menus=[menu, extra], playlists=[pl],
+                                                   first_play="title:2", title_key="menu:extra:x")
+    yield "program, first play a chapter", prog(clips, [{**a, "end": "title:2"}, b], first_play="chapter:1:2",
+                                                 title_key="playall")
+    yield "program, a default sound track", prog(clips, [{**a, "audio": [ac3, {"coding": LPCM, "default": True}],
+                                                          "end": None}, b])
+    yield "program, a forced track", prog(clips, [{**a, "subtitles": [{"lang": "eng"}, {"lang": "jpn", "forced": True}],
+                                                   "end": None}])
+    yield "program, a forced track and a default", prog(clips, [{**a, "subtitles": [
+        {"lang": "eng", "default": True}, {"lang": "jpn", "forced": True}], "end": None}])
+    yield "program, stream links and forced", prog(clips, [{**a, "subtitles": [{"lang": "eng", "forced": True}]}, b],
+                                                   menus=[menu, extra], playlists=[pl])
+    yield "program, a menu with motion", prog(clips, [a, b], menus=[{**menu, "still": False, "loop_point": 0.2},
+                                                                     extra], playlists=[pl])
+    yield "program, a menu with music, looped", prog(clips, [a, b], menus=[
+        {**menu, "music": True, "still": False, "loop": 2, "loop_point": 1, "end": "title:2"}, extra],
+        playlists=[pl])
+    yield "program, a still menu with a loop", prog(clips, [a, b], menus=[{**menu, "loop": 0, "end": "stop",
+                                                                            "still_time": 0}, extra], playlists=[pl])
+    yield "program, a menu at a frame rate", prog(clips, [a, b], menus=[{**menu, "fps": [25, 1]}, extra],
+                                                  playlists=[pl])
+    tr = {"id": "tm", "clip": "m.m2ts", "buttons": [B("p", "title:1", transition="wipe"),
+                                                    B("q", "title:2", transition="wipe", override="title:1"),
+                                                    B("r", "title:1", transition="wipe"),
+                                                    B("s", "menu:tm:p", transition="fade", audio=1, subtitle=2)]}
+    yield "program, link transitions", prog(clips, [a, b], menus=[menu, extra, tr], playlists=[pl],
+                                            transitions={"wipe": "t.m2ts", "fade": "b.m2ts"})
+    yield "program, a transition named as a title", prog(clips, [a, b], menus=[menu, extra, tr],
+                                                             playlists=[pl], transitions={
+                                                                 "wipe": "t.m2ts", "fade": "b.m2ts", "1": "t.m2ts"})
+    pop = [B("scenes", "menu:main"), B("ja", "audio:2"), B("c2", "chapter:1:2", override="title:2")]
+    yield "program, a pop-up menu", prog(clips, [{**a, "popup": True, "popup_buttons": pop}, b], menus=[menu, extra],
+                                         playlists=[pl])
+    yield "program, a pop-up menu without menus", prog(clips, [{**a, "popup": True, "popup_buttons": [B("t", "title:2")],
+                                                                "end": "lastmenu"}, b])
+    yield "program, a slideshow", prog(clips, [{**a, "hold": True, "end": None}, b],
+                                       playlists=[{"id": "s", "items": [{"title": "1", "first": 2}, {"title": "2"},
+                                                                        {"title": "1", "first": 1, "last": 2}]}])
+    yield "program, a slideshow in play all", prog(clips, [{**a, "hold": True, "end": "playall"}, {**b, "hold": True}])
+    yield "program, 720p", prog(clips, [{**a, "end": None}, {**b, "fps": [25, 1]}], video="720", menus=[menu, extra], playlists=[pl],
+                                fps=[30000, 1001])
+    yield "program, 720p at 23.976", prog(clips, [T("1")], video="720")
+    yield "program, 1080i", prog(clips, [T("1", fps=[25, 1]), T("2", "b.m2ts", fps=[30000, 1001])])
+    yield "program, fps as floats", prog(clips, [T("1", fps=[24000.0, 1001])])
+    yield "program, DTS-HD declared", prog(clips, [T("1", "d.m2ts", audio=[{"coding": DTSHD_MA, "channels": 8},
+                                                                           {"coding": DTSHD, "rate": 96000},
+                                                                           {"coding": AC3}])])
+    yield "program, DTS-HD declared, moved", Case(["program", "spec.json", "out", "--move"], prog(
+        clips, [T("1", "d.m2ts", audio=[{"coding": DTSHD_MA}, {"coding": DTS}])]).files)
+    yield "program, DTS as declared", prog(clips, [T("1", "d.m2ts", audio=[{"coding": DTS}, {"coding": DTSHD}])])
+    yield "program, LPCM at 192 kHz", prog(clips, [T("1", audio=[ac3, {"coding": LPCM, "rate": 192000}])])
+    yield "program, more tracks declared than the clip has", prog(clips, [T("1", "b.m2ts", audio=[
+        ac3, {"coding": LPCM}] + [ac3] * 3)])
+    yield "program, the same clip twice", prog(clips, [T("1"), T("2"), T("3", "b.m2ts", chapters=[0, 0.1, 0.2, 0.3])])
+    yield "program, the same clip twice, moved", Case(["program", "spec.json", "out", "--move"],
+                                                      prog(clips, [T("1"), T("2")]).files)
+    yield "program, chapters in any order", prog(clips, [T("1", chapters=[3, 0.5, -1, 0.0, 1, 1.0001, 99, 2.5])])
+    yield "program, chapters as ints", prog(clips, [T("1", chapters=[0, 1, 2, 3, 4, 5])])
+    yield "program, no chapters", prog(clips, [T("1", chapters=[])])
+    yield "program, a chapter of infinity", prog(clips, [T("1", chapters=[1e400])])
+    yield "program, a loop point of infinity", prog(clips, [a, b], menus=[{**menu, "loop_point": 1e400}, extra],
+                                                    playlists=[pl])
+    yield "program, a still time too long", prog(clips, [a, b], menus=[menu, {**extra, "still_time": 70000}],
+                                                 playlists=[pl])
+    yield "program, a loop count below 0", prog(clips, [a, b], menus=[menu, {**extra, "loop": -1}], playlists=[pl])
+    yield "program, 30 titles", prog(clips, [T(str(k), "b.m2ts", end=f"title:{k + 1}" if k < 30 else "playall")
+                                             for k in range(1, 31)])
+    yield "program, a playlist of every range", prog(clips, [{**a, "end": None}, b], playlists=[{"id": "r", "items": [
+        {"title": "1", "first": 2, "last": 2}, {"title": "1", "first": 3, "last": 99}, {"title": "1", "first": 0},
+        {"title": "1", "first": -1, "last": -1}, {"title": "2", "last": 0}]}])
+    yield "program, a playlist item past the chapters", prog(clips, [{**a, "end": None}, b], playlists=[{"id": "r", "items": [
+        {"title": "2", "first": 5}]}])
+    yield "program, an override in a pop-up and a menu", prog(clips, [{**a, "popup": True, "popup_buttons": [
+        B("x", "title:2", override="stop")]}, b], menus=[menu, extra], playlists=[pl])
+    yield "program, empty ids", prog(clips, [T(""), T("2", "b.m2ts", end="title:")])
+    yield "program, an empty title's chapter", prog(clips, [T(""), T("2", "b.m2ts", end="chapter::1")])
+    yield "program, a language not of three letters", prog(clips, [T("1", audio=[{"coding": AC3, "lang": "en"}],
+                                                                     subtitles=[{"lang": "jpnx"}])])
+    yield "program, a language not ASCII", prog(clips, [T("1", subtitles=[{"lang": "j\u00e9n"}])])
+    yield "program, a language of two non-ASCII", prog(clips, [T("1", audio=[{"coding": AC3, "lang": "\u65e5\u672c"}])])
+    yield "program, a menu default not a button", prog(clips, [a, b], menus=[{**menu, "default": "nothing"}, extra],
+                                                       playlists=[pl])
+    # refusals
+    for name, spec in (
+            ("no titles", dict(titles=[])),
+            ("two titles of one id", dict(titles=[T("1"), T("1")])),
+            ("two menus of one id", dict(titles=[a, b], menus=[menu, {**extra, "id": "main"}], playlists=[pl])),
+            ("two playlists of one id", dict(titles=[T("1")], playlists=[{"id": "p", "items": [{"title": "1"}]}] * 2)),
+            ("an end to nowhere", dict(titles=[T("1", end="title:9")])),
+            ("a chapter 0", dict(titles=[T("1", end="chapter:1:0")])),
+            ("a chapter past the title's", dict(titles=[T("1", end="chapter:1:9")])),
+            ("a chapter that is no number", dict(titles=[T("1", end="chapter:1:x")])),
+            ("a sound track that is no number", dict(titles=[T("1", end="audio:x")])),
+            ("an action of no kind", dict(titles=[T("1", end="bogus:1")])),
+            ("a menu's button not there", dict(titles=[a, b], menus=[{**menu, "buttons": [B("p", "menu:main:zz")]}])),
+            ("a playlist of nothing", dict(titles=[T("1")], playlists=[{"id": "e", "items": []}])),
+            ("a playlist of another order", dict(titles=[T("1")], playlists=[{"id": "e", "items": [{"title": "1"}],
+                                                                               "order": "backwards"}])),
+            ("a playlist of a title not there", dict(titles=[T("1")], playlists=[{"id": "e", "items": [{"title": "9"}]}])),
+            ("33 sound tracks", dict(titles=[T("1", audio=[ac3] * 33)])),
+            ("AC-3 at 96 kHz", dict(titles=[T("1", audio=[ac3, {"coding": AC3, "rate": 96000}])])),
+            ("LPCM at 44.1 kHz", dict(titles=[T("1", audio=[{"coding": LPCM, "rate": 44100}])])),
+            ("an unknown key", dict(titles=[T("1", prohibit=["next", "eject"])])),
+            ("an unknown key in a menu", dict(titles=[a, b], menus=[{**menu, "prohibit": ["play"]}, extra],
+                                               playlists=[pl])),
+            ("a transition not there", dict(titles=[a, b], menus=[menu, extra, {**tr, "buttons": [
+                B("p", "title:1", transition="x")]}], playlists=[pl])),
+            ("a pop-up's transition", dict(titles=[T("1", popup_buttons=[B("p", "title:1", transition="wipe")])],
+                                           transitions={"wipe": "t.m2ts"})),
+            ("a frame rate of none", dict(titles=[T("1", fps=[30, 1])])),
+            ("a frame rate of none, as floats", dict(titles=[T("1", fps=[29.97, 1])])),
+            ("50 fps on 1080", dict(titles=[T("1", fps=[50, 1])])),
+            ("a video named 2160 (taken as 1080)", dict(titles=[T("1", fps=[25, 1])], video="2160")),
+            ("a menu's frame rate", dict(titles=[a, b], menus=[{**menu, "fps": [60, 1]}, extra], playlists=[pl])),
+            ("a transition's frame rate", dict(titles=[a, b], menus=[menu, extra, tr], playlists=[pl],
+                                               transitions={"wipe": "t.m2ts", "fade": "b.m2ts"}, fps=[50, 1])),
+            ("DTS declared over AC-3", dict(titles=[T("1", audio=[{"coding": DTSHD}])])),
+            ("AC-3 declared over DTS", dict(titles=[T("1", "d.m2ts", audio=[ac3])])),
+            ("a missing clip", dict(titles=[T("1", "nothing.m2ts")])),
+            ("a clip that is a folder", dict(titles=[T("1", "out")])),
+            ("a missing menu clip", dict(titles=[a, b], menus=[{**menu, "clip": "none.m2ts"}, extra], playlists=[pl])),
+            ("a missing transition clip", dict(titles=[a, b], menus=[menu, extra, tr], playlists=[pl],
+                                               transitions={"wipe": "none.m2ts", "fade": "b.m2ts"})),
+            ("a menu clip of no key frames", dict(titles=[T("1")], menus=[{"id": "m", "clip": "k.m2ts",
+                                                                          "buttons": [B("p", "title:1")]}])),
+            ("a title clip with no PMT", dict(titles=[T("1", "e.m2ts")])),
+    ):
+        files = dict(clips)
+        files["e.m2ts"] = fx / "nopmt.m2ts"
+        files["k.m2ts"] = fx / "nokey.m2ts"
+        c = prog(files, **spec)
+        yield f"program refuses {name}", c
+    yield "program, no titles key", Case(["program", "spec.json", "out"], {"spec.json": b"{}"})
+    yield "program, a title with no id", Case(["program", "spec.json", "out"],
+                                              {"spec.json": b'{"titles": [{"clip": "a.m2ts"}]}'})
+    yield "program, a spec that is no JSON", Case(["program", "spec.json", "out"], {"spec.json": b'{"titles": [}'})
+    yield "program, a spec over lines that is no JSON", Case(["program", "spec.json", "out"],
+                                                             {"spec.json": b'{"titles":\n\n  [1 2]\n}'})
+    yield "program, a missing spec", Case(["program", "nothing.json", "out"])
+    yield "program, into a file", Case(["program", "spec.json", "spec.json"], prog(clips, [T("1")]).files)
+    yield "program, into a folder in a file", Case(["program", "spec.json", "spec.json/x"], prog(clips, [T("1")]).files)
+    yield "program, into out/ with a slash", Case(["program", "spec.json", "out/"], prog(clips, [T("1")]).files)
+    yield "program, into an existing BDMV", Case(["program", "spec.json", "o"], {
+        **prog(clips, [T("1")]).files, "o/BDMV/STREAM/00001.m2ts": b"old", "o/BDMV/index.bdmv": b"old"})
+    yield "program, a clip already in place", Case(["program", "spec.json", "o"], {
+        "spec.json": json.dumps({"titles": [T("1", "o/BDMV/STREAM/00001.m2ts")]}).encode(),
+        "o/BDMV/STREAM/00001.m2ts": clips["a.m2ts"]})
+    yield "program, a clip already in place, by another path", Case(["program", "spec.json", "o", "--move"], {
+        "spec.json": json.dumps({"titles": [T("1", "o/BDMV/../BDMV/STREAM/./00001.m2ts")]}).encode(),
+        "o/BDMV/STREAM/00001.m2ts": clips["a.m2ts"]})
+
+
+@unittest.skipUnless(CARGO, "needs cargo (the Rust toolchain)")
+class TestProgram(Parity):
+    def test_cases(self):
+        with tempfile.TemporaryDirectory(prefix="bdmvkit-parity-fx-") as tmp:
+            fx = Path(tmp)
+            synthetic_fixtures(fx)
+            n = self.run_cases(program_cases(fx))
+        self.assertGreater(n, 90)
 
 
 @unittest.skipUnless(CARGO, "needs cargo (the Rust toolchain)")
@@ -384,6 +616,7 @@ def ffmpeg_fixtures(fx):
     enc("silent", 2, tone=False)
     enc("rate", 3, bitrate=4_000_000)
     enc("tracks32", 1, audio=[AudioTrack() for _ in range(32)])
+    enc("two", 4, chapters=[0, 1, 2.5], audio=[AudioTrack(), AudioTrack(None, "lpcm")])
     dts = str(fx / "sound.dts")
     ffmpeg("-f", "lavfi", "-i", "sine=d=2:r=48000", "-ac", "6", "-c:a", "dca", "-strict", "-2", dts)
     enc("dts", 2, tone=False, audio=[AudioTrack(dts, "copy", 6), AudioTrack(None, "ac3", 2)])
@@ -424,6 +657,23 @@ def ffmpeg_cases(fx, names):
         yield f"retype {name}, unchanged", Case(["retype", "x.m2ts", "4096", "1"], src)
     src = {"x.m2ts": fx / "tracks32.m2ts"}
     yield "retype tracks32.m2ts, the last track", Case(["retype", "x.m2ts", str(0x1100 + 31), "130", "--chunk=4000"], src)
+    # discs of these clips (the refusals are the synthetic cases')
+    clips = {"a.m2ts": fx / "two.m2ts", "b.m2ts": fx / "i30.m2ts", "m.m2ts": fx / "menu.m2ts",
+             "n.m2ts": fx / "menu.m2ts", "t.m2ts": fx / "silent.m2ts", "d.m2ts": fx / "dts.m2ts"}
+    for name, case in program_cases(fx, clips):
+        if "refuses" not in name:
+            yield f"{name} (ffmpeg)", case
+    ac3 = {"coding": AC3}
+    yield "program, real pop-up, subtitles, 32 tracks, LPCM", prog(
+        {"p.m2ts": fx / "popup.m2ts", "s.m2ts": fx / "subs.m2ts", "x.m2ts": fx / "tracks32.m2ts",
+         "l.m2ts": fx / "lpcm.m2ts", "r.m2ts": fx / "rate.m2ts", "i.m2ts": fx / "i25.m2ts"},
+        [T("1", "p.m2ts", chapters=[0, 1, 2.5], popup=True, popup_buttons=[B("a", "title:2"), B("b", "chapter:1:3")],
+           audio=[ac3]),
+         T("2", "s.m2ts", audio=[ac3], subtitles=[{"lang": "eng"}, {"lang": "jpn", "forced": True}]),
+         T("3", "x.m2ts", audio=[{"coding": AC3, "lang": "eng", "channels": 6}] * 32),
+         T("4", "l.m2ts", audio=[{"coding": LPCM, "rate": 48000}]), T("5", "r.m2ts", audio=[ac3]),
+         T("6", "i.m2ts", fps=[25, 1], audio=[ac3], chapters=[0, 1.2])],
+        first_play="playall")
 
 
 @unittest.skipUnless(CARGO and ENCODE_OK, "needs cargo and ffmpeg with libx264")
@@ -433,7 +683,7 @@ class TestFfmpeg(Parity):
             fx = Path(tmp)
             names = ffmpeg_fixtures(fx)
             n = self.run_cases(ffmpeg_cases(fx, names))
-        self.assertGreater(n, 40)
+        self.assertGreater(n, 90)
 
 
 if __name__ == "__main__":
