@@ -1,14 +1,20 @@
 """Bad input stops with a BdmvError that says what is wrong (0.11.1), not
 with a raw Python error, and the right answer where there is one: a clip
 used twice can be moved, an empty title id can be a chapter's. Clips are
-made byte by byte (tests/test_rust_parity.py), so no tool is needed."""
+made byte by byte (tests/test_rust_parity.py); only MenuPicture needs
+ffmpeg (0.11.2)."""
 
 import os
+import shutil
+import signal
+import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 
 from bdmvkit import BdmvError, hdmv, igs, nav, pgs, program
-from tests.test_rust_parity import clip
+from tests.test_rust_parity import ENCODE_OK, ROOT, clip
 
 
 def title(tid="1", clip_="a.m2ts", **kw):
@@ -160,3 +166,42 @@ class Subtitles(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(ENCODE_OK and shutil.which("ffprobe"), "needs ffmpeg with libx264")
+class MenuPicture(unittest.TestCase):
+    """A still menu's picture that ffmpeg cannot decode is refused; looped,
+    it kept ffmpeg (and the build) running for ever (0.11.1); 0.11.2 refuses it."""
+
+    def encode(self, data):
+        with tempfile.TemporaryDirectory() as d:
+            with open(os.path.join(d, "bg.png"), "wb") as f:
+                f.write(data)
+            script = textwrap.dedent(f"""
+                import sys
+                sys.path.insert(0, {str(ROOT)!r})
+                from bdmvkit import BdmvError, igs
+                from bdmvkit.encode import encode_menu
+                with open("m.sup", "wb") as f:
+                    f.write(igs.ig_stream([igs.Button("a", 0, 0, 2, 2, bytes(16))], 1))
+                try:
+                    encode_menu("bg.png", "m.sup", "m.m2ts", fast=True)
+                except BdmvError as e:
+                    print(e)
+                """)
+            # its own process group, so that a hang ends with ffmpeg killed and the test failed
+            p = subprocess.Popen([sys.executable, "-c", script], cwd=d, stdout=subprocess.PIPE, text=True,
+                                 start_new_session=True)
+            try:
+                return p.communicate(timeout=60)[0]
+            except subprocess.TimeoutExpired:
+                os.killpg(p.pid, signal.SIGKILL)
+                p.communicate()
+                self.fail("encode_menu did not end")
+
+    def test_not_a_picture(self):
+        self.assertIn("cannot read the picture bg.png: ", self.encode(b"not a picture"))
+
+    def test_a_png_cut_short(self):
+        self.assertIn("cannot read the picture bg.png: ", self.encode(b"\x89PNG\r\n\x1a\nxxxx"))
+

@@ -231,6 +231,17 @@ pub fn patch_ig_stream_type(path: &str) -> Result<()> {
 pub fn encode_menu(background: &str, sup: &str, out: &str, fps: (i64, i64), seconds: f64, fast: bool, motion: bool,
                    music: Option<&str>, keys: &[f64]) -> Result<()> {
     let Some(ffmpeg) = which("ffmpeg") else { return bdmv("encoding needs ffmpeg (with libx264)") };
+    if !motion {
+        // a picture ffmpeg cannot decode, looped (-loop 1), keeps ffmpeg
+        // trying for ever: one frame of it is decoded first, or refused
+        let mut check = vec![ffmpeg.clone()];
+        check.extend(s(&["-hide_banner", "-nostdin", "-v", "error", "-i", background, "-frames:v", "1", "-f", "null",
+                         "-"]));
+        let p = run(&check)?;
+        if !p.ok {
+            return bdmv(format!("cannot read the picture {background}: {}", tail(strip(&text(&p.stderr)), 300)));
+        }
+    }
     let mut cmd = vec![ffmpeg];
     cmd.extend(s(&["-hide_banner", "-nostdin", "-v", "error", "-y"]));
     if motion {

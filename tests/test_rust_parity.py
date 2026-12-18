@@ -1211,12 +1211,13 @@ def tool_fixtures(fx):
                                ("wide.png", "white", "2000x60")):
         ffmpeg("-f", "lavfi", "-i", f"color=c={colour}:s={size}", "-frames:v", "1", str(fx / name))
     (fx / "notapicture.png").write_bytes(b"not a picture")
+    (fx / "cut.png").write_bytes((fx / "bg.png").read_bytes()[:60])
 
 
 def tool_cases(fx):
     path = f"{fx / 'bin'}:{os.environ.get('PATH', '')}"
     media = {n: fx / n for n in ("src.mp4", "quiet.mp4", "src25.mp4", "motion.mp4", "music.wav", "bg.png",
-                                 "btn.png", "btn2.png", "btn3.png", "wide.png", "notapicture.png")}
+                                 "btn.png", "btn2.png", "btn3.png", "wide.png", "notapicture.png", "cut.png")}
 
     def encode(*argv, path=path):
         return Case(["encode", *argv], media, python=PYTHON_CLI, path=path)
@@ -1329,7 +1330,10 @@ def tool_cases(fx):
         {**main, "buttons": [{**btn, "activated": "notapicture.png"}]}]}, "--fast")
     yield "build, a missing background", build({"titles": [t24], "menus": [{**main, "background": "no.png"}]},
                                                "--fast")
-    # (a background ffmpeg cannot read, as a still picture, makes ffmpeg run on: no case)
+    yield "build, a background that is not a picture", build({"titles": [t24], "menus": [
+        {**main, "background": "notapicture.png", "loop": 1}]}, "--fast")
+    yield "build, a background cut short", build({"titles": [t24], "menus": [{**main, "background": "cut.png"}]},
+                                                 "--fast")
     yield "build, missing music", build({"titles": [t24], "menus": [{**main, "music": "no.wav"}]}, "--fast")
     yield "build, a button without x", build({"titles": [t24], "menus": [
         {**main, "buttons": [{"id": "a", "y": 0, "selected": "btn.png"}]}]})

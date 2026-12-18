@@ -205,6 +205,13 @@ def encode_menu(background, sup, out, fps=(24000, 1001), seconds=1.0, fast=False
     if not ffmpeg:
         raise BdmvError("encoding needs ffmpeg (with libx264)")
     from .igs import patch_ig_stream_type
+    if not motion:
+        # a picture ffmpeg cannot decode, looped (-loop 1), keeps ffmpeg
+        # trying for ever: one frame of it is decoded first, or refused
+        p = subprocess.run([ffmpeg, "-hide_banner", "-nostdin", "-v", "error", "-i", background,
+                            "-frames:v", "1", "-f", "null", "-"], capture_output=True, text=True)
+        if p.returncode != 0:
+            raise BdmvError(f"cannot read the picture {background}: {p.stderr.strip()[-300:]}")
     num, den = fps
     picture = ["-i", background] if motion else \
         ["-loop", "1", "-framerate", f"{num}/{den}", "-t", f"{seconds:.3f}", "-i", background]

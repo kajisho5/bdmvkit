@@ -30,7 +30,9 @@ sound tracks, 0.8 bit-rate plans for proceedings discs, 0.9 menus with a
 video or music that play once and hold their last picture, 0.10 tracks of
 forced subtitles, 0.11 titles with up to 32 sound tracks. 0.11.1 stops on
 bad input with a `BdmvError` that says what is wrong, where 0.11 failed with
-a raw Python error (what is refused: below).
+a raw Python error (what is refused: below); 0.11.2 refuses a still menu's
+picture that ffmpeg cannot decode, where 0.11.1 kept ffmpeg running for
+ever.
 
 ## Why
 
@@ -285,7 +287,10 @@ checks the sections above name:
 * a language that is not three ASCII letters (ISO 639-2);
 * a menu's default that is not one of its buttons;
 * a program's `video` other than "1080" and "720";
-* a clip whose picture times wrap around the 33-bit, 90 kHz clock.
+* a clip whose picture times wrap around the 33-bit, 90 kHz clock;
+* a still menu's picture that ffmpeg cannot decode (one frame of it is
+  decoded before the menu is encoded: looped, it kept ffmpeg trying for
+  ever).
 
 A clip that several titles, menus or transitions use is copied for each but
 the last, so `write_program(..., move=True)` moves it once; an empty title
@@ -373,7 +378,7 @@ PID TYPE [PID TYPE ...] [--chunk BYTES]`, `program SPEC.json OUT
 `OUT/BDMV`), `sup SPEC.json OUT` (a subtitle track from cues of RGBA
 frames or index pictures), `readsup FILE.sup` (a track read back) and `ig
 SPEC.json OUT` (a menu's buttons from RGBA pictures).
-`tests/test_rust_parity.py` runs both on the same inputs, 892 command
+`tests/test_rust_parity.py` runs both on the same inputs, 894 command
 lines (clips made byte by byte, broken ones among them, and clips encoded
 by bdmvkit with ffmpeg: 1080p and 1080i, AC-3, LPCM and DTS, 32 sound
 tracks, subtitles, a menu and a pop-up menu; programs with titles,
