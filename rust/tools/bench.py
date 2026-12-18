@@ -12,7 +12,11 @@ the clip information and the chapter marks are made from) and `retype`
 DTS-HD track does) and `program` (nav.write_program: one title of the clip
 with a chapter a minute and an AC-3 track, the clip moved into place by a
 hard link's rename, so what is timed is the scan and the navigation files).
-The outputs are checked to be the same bytes."""
+Then `sup` (a subtitle track as oncemore's build makes one: 120 cues of HD
+text frames, pgs.indexed, pgs.palette and pgs.write_sup) and `ig` (a menu
+of 8 buttons, 400 x 100, in three states each of many colours:
+igs.ig_stream with igs.quantize), on pictures ffmpeg draws. The outputs
+are checked to be the same bytes."""
 
 import argparse
 import json
@@ -47,6 +51,36 @@ def timed(cmd, cwd):
     out = subprocess.run(cmd, cwd=cwd, check=True, capture_output=True,
                          env={**os.environ, "PYTHONPATH": str(ROOT)}).stdout
     return time.perf_counter() - t, out
+
+
+def graphics(tmp):
+    """The pictures and specs of `sup` and `ig`: white text with a black
+    outline on a transparent HD frame (drawtext; testsrc2 without a font),
+    and testsrc2 pictures for the buttons."""
+    font = next((f for f in ("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+                             "/System/Library/Fonts/Supplemental/Arial.ttf") if os.path.exists(f)), None)
+    lines = ["The quick brown fox jumps over the lazy dog", "A subtitle of two lines, as most are",
+             "Short", "Another line of text, near the bottom of the frame"]
+    for k, text in enumerate(lines):
+        if font:
+            vf = (f"format=rgba,drawtext=fontfile={font}:text='{text}':fontsize=64:fontcolor=white:"
+                  f"borderw=4:bordercolor=black:x=(w-text_w)/2:y=900")
+            src = "color=c=black@0.0:s=1920x1080"
+        else:
+            vf = "format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lt(Y,880),0,r(X,Y))'"
+            src = "testsrc2=s=1920x1080"
+        subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i", src, "-frames:v", "1",
+                        "-vf", vf, "-pix_fmt", "rgba", "-f", "rawvideo", str(tmp / f"cue{k}.rgba")], check=True)
+    cues = [{"start": 2.0 * n, "end": 2.0 * n + 1.9, "rgba": f"cue{n % 4}.rgba"} for n in range(120)]
+    (tmp / "sup.json").write_text(json.dumps({"cues": cues}))
+    for k in range(24):
+        subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=s=400x100:d=30",
+                        "-ss", str(k), "-frames:v", "1", "-pix_fmt", "rgba", "-f", "rawvideo",
+                        str(tmp / f"btn{k}.rgba")], check=True)
+    buttons = [{"id": f"b{k}", "x": 200 + 600 * (k % 2), "y": 100 + 200 * (k // 2), "w": 400, "h": 100,
+                "normal": f"btn{3 * k}.rgba", "selected": f"btn{3 * k + 1}.rgba", "activated": f"btn{3 * k + 2}.rgba",
+                "commands": ["218100000000000100000000"]} for k in range(8)]
+    (tmp / "ig.json").write_text(json.dumps({"buttons": buttons, "frame_rate": 1}))
 
 
 def main():
@@ -85,13 +119,17 @@ def main():
         spec = {"titles": [{"id": "1", "clip": "t.m2ts", "chapters": list(range(0, max(seconds, 1), 60)),
                             "audio": [{"coding": 0x81, "lang": "eng"}]}]}
         (tmp / "spec.json").write_text(json.dumps(spec))
-        for name in ("scan", "retype", "program"):
+        graphics(tmp)
+        for name in ("scan", "retype", "program", "sup", "ig"):
             times = {"python": [], "rust": []}
             outs = {}
             for _ in range(args.runs):
                 for impl, cmd in (("python", python), ("rust", rust)):
                     if name == "scan":
                         t, out = timed(cmd + ["scan", clip], tmp)
+                    elif name in ("sup", "ig"):
+                        t, out = timed(cmd + [name, f"{name}.json", f"out-{impl}.sup"], tmp)
+                        out += (tmp / f"out-{impl}.sup").read_bytes()
                     elif name == "program":
                         out_dir = tmp / f"out-{impl}"
                         shutil.rmtree(out_dir, ignore_errors=True)
