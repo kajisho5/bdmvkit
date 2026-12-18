@@ -22,6 +22,11 @@ PMT_PID = 0x0100
 # are AUDIO_PID to AUDIO_PID + 31.
 MAX_AUDIO_TRACKS = 32
 
+# A play item's angles, its own clip among them: number_of_angles is an
+# 8-bit field (playlist.angle_block). No public description gives a lower
+# limit players keep to.
+MAX_ANGLES = 255
+
 # frame rate -> (video_format, frame_rate) codes; 25 and 29.97 fps are coded
 # as progressive frames in an interlaced (1080i) stream, as the format has
 # no 1080p at those rates

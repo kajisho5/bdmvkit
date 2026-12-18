@@ -15,8 +15,8 @@ file. A button may also have "activated" and "normal" pictures, "nav"
 ({"up": id, ...}), "auto", "audio", "subtitle" and "override"; a menu
 "default" (a button id), "fps", "loop", "end", "seconds", "prohibit",
 "music" (a sound file) and "loop_point" (its "background" may be a video); a
-title "default_audio", "default_subtitle", "forced_subtitle", "prohibit"
-and "popup" ({"buttons": [...], "default"}: its pop-up menu, buttons as a
+title "default_audio", "default_subtitle", "forced_subtitle", "prohibit",
+"angles" (the clips of its angles 2, 3 ...) and "popup" ({"buttons": [...], "default"}: its pop-up menu, buttons as a
 menu's). The disc may have "playlists" ([{"id", "items": [n or [n, first,
 last]], "order", "end"}]), "first_play" and "title_key". A value of the
 wrong JSON type is refused before anything is read (disc._check).

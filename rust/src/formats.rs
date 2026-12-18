@@ -16,6 +16,8 @@ pub const IG_PID: i64 = 0x1400;
 pub const PMT_PID: i64 = 0x0100;
 
 pub const MAX_AUDIO_TRACKS: usize = 32;
+/// A play item's angles, its own clip among them (number_of_angles is 8 bits).
+pub const MAX_ANGLES: usize = 255;
 
 pub const CODING_H264: i64 = 0x1B;
 pub const CODING_LPCM: i64 = 0x80;

@@ -631,6 +631,7 @@ fn read_program(spec: &Json) -> Result<Program> {
             popup: flag(t, "popup", false),
             popup_buttons: list(t, "popup_buttons")?.iter().map(button).collect::<Result<_>>()?,
             hold: flag(t, "hold", false),
+            angles: strings(t, "angles")?,
         });
     }
     let mut playlists = Vec::new();
@@ -830,6 +831,8 @@ fn build(disc_path: &str, out: &str, move_clips: bool, fast: bool) -> Result<Str
         let prohibit = array(get_or(t, "prohibit", &empty)?, "prohibit")?.iter()
             .map(|s| string(s, "prohibit")).collect::<Result<Vec<_>>>()?;
         let forced_subtitle = opt_number(get_or(t, "forced_subtitle", &Json::Null)?, "forced_subtitle")?;
+        let angles = array(get_or(t, "angles", &empty)?, "angles")?.iter()
+            .map(|a| Ok(nav::join(&base, &string(a, "angles")?))).collect::<Result<Vec<_>>>()?;
         // Disc.add_title's checks, in its order
         if encode::format_of(fps).is_none() {
             return Err(Error::Bdmv(format!("{}/{} fps has no Blu-ray format", fps.0, fps.1)));
@@ -856,7 +859,7 @@ fn build(disc_path: &str, out: &str, move_clips: bool, fast: bool) -> Result<Str
             audio.push(TrackSpec { codec, channels: int(&a[1], "channels")?, lang: opt_string(&a[2], "a language")?, rate });
         }
         d.add_title(DiscTitle { clip, fps, chapters, audio, subtitles, end, default_audio: default_audio_track,
-                                default_subtitle, prohibit, forced_subtitle })?;
+                                default_subtitle, prohibit, forced_subtitle, angles })?;
     }
     for p in array(get_or(&spec, "playlists", &empty)?, "playlists")? {
         let id = string(req(p, "id")?, "id")?;

@@ -26,7 +26,7 @@ import math
 import re
 
 from .errors import BdmvError
-from .formats import MAX_AUDIO_TRACKS, rate_code
+from .formats import MAX_ANGLES, MAX_AUDIO_TRACKS, rate_code
 from .uops import KEYS
 
 
@@ -86,6 +86,10 @@ class Title:
     # Disc.add_popup does; empty when the clip's IG stream is made elsewhere
     # from a menu's buttons)
     hold: bool = False           # each chapter a picture held until Next (a slideshow)
+    angles: list = dataclasses.field(default_factory=list)
+    # (Clips of its angles 2, 3 ...: the same scene seen otherwise, switched
+    # with the remote's Angle key; `clip` is angle 1. Each is its own clip,
+    # with the title's streams and the same span of picture times)
 
 
 @dataclasses.dataclass
@@ -254,6 +258,13 @@ class Program:
                 if b.transition:
                     raise BdmvError(f"title {t.id!r}: a pop-up menu's button ({b.id!r}) "
                                     "cannot play a transition")
+        for t in self.titles:
+            if len(t.angles) + 1 > MAX_ANGLES:
+                raise BdmvError(f"title {t.id!r} has {len(t.angles) + 1} angles; a play item "
+                                f"has at most {MAX_ANGLES} (number_of_angles is 8 bits)")
+            if t.angles and t.popup:
+                raise BdmvError(f"title {t.id!r}: a title with angles cannot have a pop-up menu "
+                                "(its buttons would be in angle 1's clip alone)")
         if self.video not in ("1080", "720"):
             raise BdmvError(f"video {self.video!r}: a disc is \"1080\" or \"720\"")
         for t in self.titles:

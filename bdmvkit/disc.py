@@ -54,6 +54,7 @@ class Title:
     default_subtitle: int = None  # the subtitle track shown when it starts (None: off)
     prohibit: list = dataclasses.field(default_factory=list)           # uops.KEYS names
     forced_subtitle: int = None  # the track of forced subtitles (pgs.write_sup forced)
+    angles: list = dataclasses.field(default_factory=list)   # clips of angles 2, 3 ...
 
 
 @dataclasses.dataclass
@@ -89,15 +90,17 @@ class Menu:
 
 
 def _check_streams(n, title):
-    """The title's sound and subtitle tracks must be in its clip, with the
-    PIDs the playlist gives them (encode.encode_clip makes them so)."""
-    pids = stream_pids(title.clip)
+    """The title's sound and subtitle tracks must be in its clip, and in
+    each of its angles' clips, with the PIDs the playlist gives them
+    (encode.encode_clip makes them so)."""
     want = [("audio", AUDIO_PID, k) for k in range(len(title.audio))] + \
         [("subtitle", PG_PID, k) for k in range(len(title.subtitles))]
-    for kind, first, k in want:
-        if first + k not in pids:
-            raise BdmvError(f"title {n}: {kind} track {k + 1} is not in {title.clip} "
-                            f"(no stream with PID {first + k:#06x})")
+    for clip in [title.clip] + list(title.angles):
+        pids = stream_pids(clip)
+        for kind, first, k in want:
+            if first + k not in pids:
+                raise BdmvError(f"title {n}: {kind} track {k + 1} is not in {clip} "
+                                f"(no stream with PID {first + k:#06x})")
 
 
 class Disc:
@@ -114,7 +117,7 @@ class Disc:
 
     def add_title(self, clip, fps=(24000, 1001), chapters=(0.0,), audio=(("ac3", 2, "und"),),
                   subtitles=(), end=None, default_audio=None, default_subtitle=None,
-                  prohibit=(), forced_subtitle=None):
+                  prohibit=(), forced_subtitle=None, angles=()):
         """Add a title; returns its number (1-based), its id in actions
         ("title:2"). audio: (codec, channels, language[, rate]) per track,
         codec "ac3", "lpcm", "dts", "dtshd" (DTS-HD High Resolution) or
@@ -126,7 +129,11 @@ class Disc:
         none); prohibit: remote keys it does not allow (uops.KEYS);
         forced_subtitle: the track of forced subtitles (written with
         pgs.write_sup(..., forced=True)), selected and not shown as the title
-        starts when no track is the default, so that they appear."""
+        starts when no track is the default, so that they appear.
+        angles: the clips of the title's angles 2, 3 ... (the same scene
+        seen otherwise, switched with the remote's Angle key; `clip` is
+        angle 1), each encoded as `clip` is, with its tracks, frame rate and
+        chapter key frames, and as long; an angle change is not seamless."""
         if tuple(fps) not in FORMATS:
             raise BdmvError(f"{fps[0]}/{fps[1]} fps has no Blu-ray format")
         for codec, _, _, *rate in audio:
@@ -143,7 +150,7 @@ class Disc:
                 raise BdmvError(f"{name} {k}: the title has {n} such tracks")
         self.titles.append(Title(clip, tuple(fps), list(chapters) or [0.0], list(audio),
                                  list(subtitles), end, default_audio, default_subtitle,
-                                 list(prohibit), forced_subtitle))
+                                 list(prohibit), forced_subtitle, list(angles)))
         return len(self.titles)
 
     def add_playlist(self, playlist_id, items, order="sequential", end=None):
@@ -216,7 +223,8 @@ class Disc:
                 [program.Subtitle(_lang(lang), k == t.default_subtitle, k == t.forced_subtitle)
                  for k, lang in enumerate(t.subtitles, 1)], end, list(t.prohibit),
                 popup=n in self.popups,
-                popup_buttons=[_button(b) for b in self.popups.get(n, ((), None))[0]]))
+                popup_buttons=[_button(b) for b in self.popups.get(n, ((), None))[0]],
+                angles=list(t.angles)))
         menus = []
         for m in self.menus:
             still = m.still or not (m.music or (probe and _motion(m)))
@@ -427,7 +435,8 @@ def _check(spec):
              "chapters": (*LIST, number, "a number"), "audio": (*LIST, track, None),
              "subtitles": (*LIST, lambda x: x is None or text(x), "a language code"),
              "end": ACTION, "default_audio": WHOLE, "default_subtitle": WHOLE,
-             "forced_subtitle": WHOLE, "prohibit": (*LIST, text, "a key name")}
+             "forced_subtitle": WHOLE, "prohibit": (*LIST, text, "a key name"),
+             "angles": (*LIST, name, "a file name")}
     POPUP = {"buttons": LIST, "default": (text, "a button id", True)}
     PLAYLIST = {"id": (text, "a string", False), "items": (*LIST, item, None),
                 "order": (text, "a string", False), "end": ACTION}
@@ -479,7 +488,8 @@ def from_description(spec, base):
                        subtitles=t.get("subtitles", []), end=t.get("end"),
                        default_audio=t.get("default_audio"),
                        default_subtitle=t.get("default_subtitle"),
-                       prohibit=t.get("prohibit", []), forced_subtitle=t.get("forced_subtitle"))
+                       prohibit=t.get("prohibit", []), forced_subtitle=t.get("forced_subtitle"),
+                       angles=[os.path.join(base, a) for a in t.get("angles", [])])
     for p in spec.get("playlists", []):
         disc.add_playlist(p["id"], p["items"], p.get("order", "sequential"), p.get("end"))
 

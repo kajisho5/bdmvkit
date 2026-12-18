@@ -482,6 +482,26 @@ def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
     yield "program, DTS-HD declared, moved", Case(["program", "spec.json", "out", "--move"], prog(
         clips, [T("1", "d.m2ts", audio=[{"coding": DTSHD_MA}, {"coding": DTS}])]).files)
     yield "program, DTS as declared", prog(clips, [T("1", "d.m2ts", audio=[{"coding": DTS}, {"coding": DTSHD}])])
+    # multi-angle titles: the angles' clips after all the others, and the
+    # angle block in every playlist that plays them
+    more = {**clips, "a2.m2ts": clips["a.m2ts"], "a3.m2ts": clips["a.m2ts"], "d2.m2ts": clips["d.m2ts"]}
+    yield "program, a title with angles", prog(more, [{**a, "angles": ["a2.m2ts", "a3.m2ts"], "end": None}])
+    yield "program, angles with menus and playlists", prog(more, [{**a, "angles": ["a2.m2ts"]},
+                                                                   {**b, "angles": ["b.m2ts"]}],
+                                                           menus=[menu, extra, tr], playlists=[pl, {**pl, "id": "q",
+                                                                                                     "order": "shuffle"}],
+                                                           transitions={"wipe": "t.m2ts", "fade": "b.m2ts"})
+    yield "program, angles, moved", Case(["program", "spec.json", "out", "--move"], prog(
+        more, [{**a, "angles": ["a2.m2ts", "a.m2ts", "a3.m2ts"]}, {**b, "angles": ["b.m2ts"], "end": "playall"}],
+        menus=[menu, extra], playlists=[pl]).files)
+    yield "program, a slideshow with angles", prog(more, [{**a, "hold": True, "angles": ["a2.m2ts"], "end": None}],
+                                                   playlists=[{"id": "s", "items": [{"title": "1", "first": 2}]}])
+    yield "program, angles of DTS retyped", prog(more, [T("1", "d.m2ts", audio=[{"coding": DTSHD_MA},
+                                                                                {"coding": DTSHD}, {"coding": AC3}],
+                                                          angles=["d2.m2ts"])])
+    yield "program, angles of DTS retyped, moved", Case(["program", "spec.json", "out", "--move"], prog(
+        more, [T("1", "d.m2ts", audio=[{"coding": DTSHD}], angles=["d2.m2ts", "d.m2ts"])]).files)
+    yield "program, 255 angles", prog(more, [T("1", "b.m2ts", angles=["b.m2ts"] * 254, chapters=[0])])
     yield "program, LPCM at 192 kHz", prog(clips, [T("1", audio=[ac3, {"coding": LPCM, "rate": 192000}])])
     yield "program, more tracks declared than the clip has", prog(clips, [T("1", "b.m2ts", audio=[
         ac3, {"coding": LPCM}] + [ac3] * 3)])
@@ -598,6 +618,14 @@ def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
             ("a transition's frame rate", dict(titles=[a, b], menus=[menu, extra, tr], playlists=[pl],
                                                transitions={"wipe": "t.m2ts", "fade": "b.m2ts"}, fps=[50, 1])),
             ("DTS declared over AC-3", dict(titles=[T("1", audio=[{"coding": DTSHD}])])),
+            ("256 angles", dict(titles=[T("1", angles=["a.m2ts"] * 255)])),
+            ("angles and a pop-up menu", dict(titles=[T("1", angles=["a.m2ts"], popup=True,
+                                                        popup_buttons=[B("p", "title:1")])])),
+            ("an angle of another span", dict(titles=[T("1", angles=["a.m2ts", "b.m2ts"])])),
+            ("an angle of AC-3 declared DTS", dict(titles=[T("1", "d.m2ts", audio=[{"coding": DTS}],
+                                                             angles=["a.m2ts"])])),
+            ("a missing angle clip", dict(titles=[T("1", angles=["none.m2ts"])])),
+            ("an angle clip of no key frames", dict(titles=[T("1", "b.m2ts"), T("2", angles=["k.m2ts"])])),
             ("AC-3 declared over DTS", dict(titles=[T("1", "d.m2ts", audio=[ac3])])),
             ("a missing clip", dict(titles=[T("1", "nothing.m2ts")])),
             ("a clip that is a folder", dict(titles=[T("1", "out")])),
@@ -1370,6 +1398,7 @@ def tool_cases(fx):
               {"default_audio": "1"}, {"default_audio": 1.0}, {"default_audio": True}, {"forced_subtitle": "x"},
               {"prohibit": "menu"}, {"prohibit": [1]}, {"popup": [1]}, {"popup": {"buttons": "x"}},
               {"popup": {"buttons": [1]}}, {"popup": {"buttons": [btn], "default": 1}}, {"popup": 0},
+              {"angles": "p24.m2ts"}, {"angles": [1]}, {"angles": [""]}, {"angles": [None]}, {"angles": None},
               {"end": None, "default_audio": None, "audio": [["ac3", 2, "en"]], "x": [1]}):
         bad.append({"titles": [{**t24, **t}]})
     for p in ([], {"id": 1, "items": [1]}, {"id": "a", "items": 1}, {"id": "a", "items": [True]},
@@ -1407,6 +1436,18 @@ def tool_cases(fx):
     yield "disc, a refusal before anything moves", disc({"titles": [t24, {**forced, "forced_subtitle": 3}]},
                                                        "--move")
     yield "disc, a missing clip moved", disc({"titles": [{"clip": "nothing.m2ts"}]}, "--move")
+    # multi-angle titles (each angle a clip of the title's length and tracks)
+    angles = {"clip": "p24.m2ts", "chapters": [0, 1, 2], "angles": ["p24.m2ts", "p24.m2ts"]}
+    yield "build, a title with angles", build({"titles": [angles, {"clip": "two.m2ts", "audio": [
+        ["ac3", 2, "en"], ["lpcm", 2, "ja"]], "angles": ["two.m2ts"]}], "menus": [main],
+        "playlists": [{"id": "p", "items": [[1, 2], 2]}]}, "--fast")
+    yield "build, angles of no angles", build({"titles": [{**angles, "angles": []}]})
+    yield "build, an angle of another length", build({"titles": [{**angles, "angles": ["two.m2ts"]}]})
+    yield "build, an angle without the title's subtitles", build({"titles": [
+        {"clip": "subs.m2ts", "subtitles": ["en"], "angles": ["subs.m2ts", "p24.m2ts"]}]})
+    yield "build, an angle missing", build({"titles": [{**angles, "angles": ["nothing.m2ts"]}]})
+    yield "build, angles and a pop-up menu", build({"titles": [{**angles, "popup": {"buttons": [btn]}}]})
+    yield "disc, angles moved", disc({"titles": [angles, t24]}, "--move")
     for argv in ([], ["a"], ["a", "b", "c"], ["a", "b", "--move=1"], ["a", "b", "--bogus"], ["-h"]):
         yield f"argv disc {' '.join(argv)}", Case(["disc", *argv], status_only=True)
 

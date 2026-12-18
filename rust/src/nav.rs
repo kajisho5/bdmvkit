@@ -202,6 +202,8 @@ pub struct Piece {
     pub hold: bool,
     pub still: Still,
     pub uo: u64,
+    /// clip names of angles 2, 3 ...
+    pub angles: Vec<String>,
 }
 
 /// list[i], with Python's negative indices and IndexError.
@@ -232,6 +234,7 @@ impl Piece {
             ig: self.ig,
             still: self.still,
             uo: self.uo,
+            angles: self.angles.clone(),
         })
     }
 }
@@ -646,10 +649,12 @@ fn codes(fps: Fps, program: &Program) -> Result<(i64, i64)> {
     }
 }
 
-/// nav.audio_stream_types: [(PID, stream type)] the title's clip needs
-/// changed so that its sound tracks are marked as the title declares them.
-pub fn audio_stream_types(title: &Title) -> Result<Vec<(i64, i64)>> {
-    let have = stream_pids(&title.clip, PMT_PID)?;
+/// nav.audio_stream_types: [(PID, stream type)] the title's clip (or
+/// `clip`, one of its angles') needs changed so that its sound tracks are
+/// marked as the title declares them.
+pub fn audio_stream_types(title: &Title, clip: Option<&str>) -> Result<Vec<(i64, i64)>> {
+    let clip = clip.unwrap_or(&title.clip);
+    let have = stream_pids(clip, PMT_PID)?;
     let mut out = Vec::new();
     for (k, a) in title.audio.iter().enumerate() {
         let pid = AUDIO_PID + k as i64;
@@ -661,7 +666,7 @@ pub fn audio_stream_types(title: &Title) -> Result<Vec<(i64, i64)>> {
             out.push((pid, a.coding));
         } else {
             return bdmv(format!("title {}: sound track {} has stream type {got:#04x} in {}, not the declared {:#04x}",
-                                repr_str(&title.id), k + 1, title.clip, a.coding));
+                                repr_str(&title.id), k + 1, clip, a.coding));
         }
     }
     Ok(out)
@@ -707,6 +712,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     for key in &transition_names {
         sources.push(abspath(&p.transitions.iter().find(|(n, _)| n == key).unwrap().1));
     }
+    sources.extend(p.titles.iter().flat_map(|t| t.angles.iter().map(|a| abspath(a))));
     let in_place: Vec<String> = (1..=sources.len()).map(|k| abspath(&stream(&format!("{k:05}")))).collect();
     let uses = std::cell::RefCell::new(sources);
     let place = |src: &str, name: &str| -> Result<String> {
@@ -728,9 +734,11 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     let clpi_path = |name: &str| format!("CLIPINF/{name}.clpi");
     let mut pieces: Vec<(String, Piece)> = Vec::new();
     let mut chapters = Vec::new();
+    let mut spans: Vec<(i64, i64)> = Vec::new();
     for (n, t) in p.titles.iter().enumerate() {
         let name = format!("{:05}", n + 1);
         let scan = scan_m2ts(&t.clip, VIDEO_PID)?;
+        spans.push((scan.first_pts, scan.end_pts));
         let (video_format, frame_rate) = codes(t.fps, p)?;
         let audio: Vec<Track> = t.audio.iter()
             .map(|a| Track { coding: a.coding, channels: a.channels, lang: a.lang.clone(), rate: Some(a.rate) })
@@ -742,8 +750,9 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         pieces_set(&mut pieces, t.id.clone(), Piece {
             clip: name.clone(), video_format, frame_rate, audio: audio.clone(), pg: pg.clone(), marks,
             end: scan.end_pts.div_euclid(2), ig: t.popup, hold: t.hold, still: Still::Mode(0), uo: mask(&names),
+            angles: vec![],
         });
-        let types = audio_stream_types(t)?;
+        let types = audio_stream_types(t, None)?;
         write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &audio, &pg, t.popup)?)?;
         let dest = place(&t.clip, &name)?;
         if !types.is_empty() {
@@ -802,6 +811,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         pieces_set(&mut pieces, format!("menu:{}", m.id), Piece {
             clip: name.clone(), video_format, frame_rate, audio: audio.clone(), pg: vec![], marks,
             end: scan.end_pts.div_euclid(2), ig: true, hold: false, still, uo: mask(&m.prohibit),
+            angles: vec![],
         });
         match loops.iter_mut().find(|(i, _)| *i == m.id) {
             Some(e) => e.1 = (m.still, n_marks - 1),
@@ -823,10 +833,37 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         pieces_set(&mut pieces, key.clone(), Piece {
             clip: name.clone(), video_format, frame_rate, audio: audio.clone(), pg: vec![],
             marks: vec![scan.first_pts.div_euclid(2)], end: scan.end_pts.div_euclid(2), ig: false, hold: false,
-            still: Still::Mode(0), uo: 0,
+            still: Still::Mode(0), uo: 0, angles: vec![],
         });
         write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &audio, &[], false)?)?;
         place(src, &name)?;
+    }
+    // the angles' clips, after all the others: each its own clip with the
+    // title's streams, over the same span of picture times as angle 1
+    let mut k = first + names.len();
+    for (t, &(first_pts, end_pts)) in p.titles.iter().zip(&spans) {
+        for (i, src) in t.angles.iter().enumerate() {
+            let name = format!("{k:05}");
+            k += 1;
+            let scan = scan_m2ts(src, VIDEO_PID)?;
+            if (scan.first_pts, scan.end_pts) != (first_pts, end_pts) {
+                let s = |x: i64| format!("{:.3}", x as f64 / 90000.0);
+                return bdmv(format!("title {}: angle {} ({src}) has pictures from {} s to {} s, angle 1 from {} s \
+                                     to {} s; the angles of a title must start and end together", repr_str(&t.id),
+                                    i + 2, s(scan.first_pts), s(scan.end_pts), s(first_pts), s(end_pts)));
+            }
+            let piece = pieces_get(&pieces, &t.id)?.clone();
+            write_both(out_dir, &clpi_path(&name),
+                       &clpi(&scan, piece.video_format, piece.frame_rate, &piece.audio, &piece.pg, false)?)?;
+            let types = audio_stream_types(t, Some(src))?;
+            let dest = place(src, &name)?;
+            if !types.is_empty() {
+                set_stream_types(&dest, &types, PMT_PID, 1 << 22)?;
+            }
+            if let Some(e) = pieces.iter_mut().find(|(key, _)| *key == t.id) {
+                e.1.angles.push(name);
+            }
+        }
     }
     let nav = Navigation::new(p)?;
     for (n, (kind, ident, _)) in nav.titles.iter().enumerate() {
