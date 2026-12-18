@@ -247,7 +247,9 @@ pub fn parse(text: &str) -> Result<Json> {
     Ok(v)
 }
 
-fn quote(s: &str, out: &mut String) {
+/// A str as json.dumps writes it: with ensure_ascii, every character
+/// outside ' '..'~' as \uXXXX; without, only the control characters.
+fn quote_as(s: &str, ascii: bool, out: &mut String) {
     out.push('"');
     for c in s.chars() {
         match c {
@@ -258,7 +260,7 @@ fn quote(s: &str, out: &mut String) {
             '\t' => out.push_str("\\t"),
             '\u{8}' => out.push_str("\\b"),
             '\u{c}' => out.push_str("\\f"),
-            c if (c as u32) < 0x20 || (c as u32) > 0x7E => {
+            c if (c as u32) < 0x20 || (ascii && (c as u32) > 0x7E) => {
                 let mut buf = [0u16; 2];
                 for u in c.encode_utf16(&mut buf) {
                     out.push_str(&format!("\\u{:04x}", u));
@@ -273,25 +275,34 @@ fn quote(s: &str, out: &mut String) {
 /// json.dumps(value, indent=2)
 pub fn dumps(v: &Json) -> String {
     let mut out = String::new();
-    write(v, 0, &mut out);
+    write(v, 0, true, &mut out);
     out
 }
 
-fn write(v: &Json, depth: usize, out: &mut String) {
+/// json.dumps(value, indent=2, ensure_ascii=False)
+pub fn dumps_unicode(v: &Json) -> String {
+    let mut out = String::new();
+    write(v, 0, false, &mut out);
+    out
+}
+
+fn write(v: &Json, depth: usize, ascii: bool, out: &mut String) {
     let pad = |d: usize| "  ".repeat(d);
     match v {
         Json::Null => out.push_str("null"),
         Json::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
         Json::Int(i) => out.push_str(&i.to_string()),
+        Json::Float(x) if x.is_nan() => out.push_str("NaN"),
+        Json::Float(x) if x.is_infinite() => out.push_str(if *x > 0.0 { "Infinity" } else { "-Infinity" }),
         Json::Float(x) => out.push_str(&py::float_repr(*x)),
-        Json::Str(s) => quote(s, out),
+        Json::Str(s) => quote_as(s, ascii, out),
         Json::Arr(a) if a.is_empty() => out.push_str("[]"),
         Json::Obj(o) if o.is_empty() => out.push_str("{}"),
         Json::Arr(a) => {
             out.push_str("[\n");
             for (k, x) in a.iter().enumerate() {
                 out.push_str(&pad(depth + 1));
-                write(x, depth + 1, out);
+                write(x, depth + 1, ascii, out);
                 out.push_str(if k + 1 < a.len() { ",\n" } else { "\n" });
             }
             out.push_str(&pad(depth));
@@ -301,14 +312,36 @@ fn write(v: &Json, depth: usize, out: &mut String) {
             out.push_str("{\n");
             for (k, (key, x)) in o.iter().enumerate() {
                 out.push_str(&pad(depth + 1));
-                quote(key, out);
+                quote_as(key, ascii, out);
                 out.push_str(": ");
-                write(x, depth + 1, out);
+                write(x, depth + 1, ascii, out);
                 out.push_str(if k + 1 < o.len() { ",\n" } else { "\n" });
             }
             out.push_str(&pad(depth));
             out.push('}');
         }
+    }
+}
+
+/// repr() of the Python value json.load makes of `v`.
+pub fn py_repr(v: &Json) -> String {
+    match v {
+        Json::Null => "None".into(),
+        Json::Bool(b) => (if *b { "True" } else { "False" }).into(),
+        Json::Int(i) => i.to_string(),
+        Json::Float(x) => py::float_repr(*x),
+        Json::Str(s) => py::repr_str(s),
+        Json::Arr(a) => format!("[{}]", a.iter().map(py_repr).collect::<Vec<_>>().join(", ")),
+        Json::Obj(o) => format!("{{{}}}", o.iter().map(|(k, v)| format!("{}: {}", py::repr_str(k), py_repr(v)))
+            .collect::<Vec<_>>().join(", ")),
+    }
+}
+
+/// str() of the Python value json.load makes of `v`.
+pub fn py_str(v: &Json) -> String {
+    match v {
+        Json::Str(s) => s.clone(),
+        v => py_repr(v),
     }
 }
 

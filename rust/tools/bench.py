@@ -15,8 +15,10 @@ hard link's rename, so what is timed is the scan and the navigation files).
 Then `sup` (a subtitle track as oncemore's build makes one: 120 cues of HD
 text frames, pgs.indexed, pgs.palette and pgs.write_sup) and `ig` (a menu
 of 8 buttons, 400 x 100, in three states each of many colours:
-igs.ig_stream with igs.quantize), on pictures ffmpeg draws. The outputs
-are checked to be the same bytes."""
+igs.ig_stream with igs.quantize), on pictures ffmpeg draws, and `plan`
+(the bdmvkit command: a chapter list of 1000 sessions on a BD-25, below
+their floors, with its warnings). The outputs are checked to be the same
+bytes."""
 
 import argparse
 import json
@@ -120,12 +122,20 @@ def main():
                             "audio": [{"coding": 0x81, "lang": "eng"}]}]}
         (tmp / "spec.json").write_text(json.dumps(spec))
         graphics(tmp)
-        for name in ("scan", "retype", "program", "sup", "ig"):
+        (tmp / "chapters.txt").write_text("".join(f"{k // 6}:{k % 6 * 10:02d}:00 Session {k + 1}\n"
+                                                  for k in range(1000)), encoding="utf-8")
+        for name in ("scan", "retype", "program", "sup", "ig", "plan"):
             times = {"python": [], "rust": []}
             outs = {}
             for _ in range(args.runs):
                 for impl, cmd in (("python", python), ("rust", rust)):
-                    if name == "scan":
+                    if name == "plan":
+                        cmd = [sys.executable, "-m", "bdmvkit"] if impl == "python" else rust
+                        t0 = time.perf_counter()
+                        r = subprocess.run(cmd + ["plan", "chapters.txt", "--disc", "bd25", "--duration", "170:00:00"],
+                                           cwd=tmp, capture_output=True, env={**os.environ, "PYTHONPATH": str(ROOT)})
+                        t, out = time.perf_counter() - t0, r.stdout + r.stderr + bytes([r.returncode])
+                    elif name == "scan":
                         t, out = timed(cmd + ["scan", clip], tmp)
                     elif name in ("sup", "ig"):
                         t, out = timed(cmd + [name, f"{name}.json", f"out-{impl}.sup"], tmp)

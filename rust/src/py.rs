@@ -235,21 +235,186 @@ pub fn int_of(text: &str) -> Result<i64> {
 }
 
 pub fn parse_int(text: &str) -> Option<i64> {
-    let t = text.trim();
-    let (neg, digits) = match t.as_bytes().first() {
-        Some(b'-') => (true, &t[1..]),
-        Some(b'+') => (false, &t[1..]),
+    let t = strip(text);
+    let (neg, digits) = match t.chars().next() {
+        Some('-') => (true, &t[1..]),
+        Some('+') => (false, &t[1..]),
         _ => (false, t),
     };
     if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') || digits.contains("__") {
         return None;
     }
-    let clean: String = digits.chars().filter(|c| *c != '_').collect();
-    if !clean.bytes().all(|c| c.is_ascii_digit()) {
-        return None;
+    let mut clean = String::new();
+    for c in digits.chars().filter(|c| *c != '_') {
+        clean.push(char::from_digit(digit(c)?, 10).unwrap());
     }
     let v: i64 = clean.parse().ok()?;
     Some(if neg { -v } else { v })
+}
+
+/// The first code point of each run of ten decimal digits (Unicode
+/// category Nd), which Python's int(), float() and the regular expression
+/// \d take as digits.
+const DIGIT_ZEROS: [u32; 68] = [
+    0x30, 0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6, 0xe50, 0xed0,
+    0xf20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620,
+    0xa8d0, 0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10, 0x104a0, 0x10d30, 0x11066, 0x110f0, 0x11136, 0x111d0,
+    0x112f0, 0x11450, 0x114d0, 0x11650, 0x116c0, 0x11730, 0x118e0, 0x11950, 0x11c50, 0x11d50, 0x11da0, 0x11f50,
+    0x16a60, 0x16ac0, 0x16b50, 0x1d7ce, 0x1d7d8, 0x1d7e2, 0x1d7ec, 0x1d7f6, 0x1e140, 0x1e2f0, 0x1e4f0, 0x1e950,
+    0x1fbf0,
+];
+
+/// The value of a decimal digit (\d), or None.
+pub fn digit(c: char) -> Option<u32> {
+    let u = c as u32;
+    if c.is_ascii_digit() {
+        return Some(u - 0x30);
+    }
+    DIGIT_ZEROS.iter().find(|&&z| (z..z + 10).contains(&u)).map(|z| u - z)
+}
+
+/// str.isspace() of one character (and the regular expression \s).
+pub fn is_space(c: char) -> bool {
+    c.is_whitespace() || ('\x1c'..='\x1f').contains(&c)
+}
+
+/// str.strip()
+pub fn strip(s: &str) -> &str {
+    s.trim_matches(is_space)
+}
+
+/// str.splitlines(): lines split at \n, \r, \r\n, \v, \f, \x1c-\x1e,
+/// \x85, U+2028 and U+2029.
+pub fn splitlines(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let mut it = s.char_indices().peekable();
+    while let Some((i, c)) = it.next() {
+        if matches!(c, '\n' | '\r' | '\x0b' | '\x0c' | '\x1c' | '\x1d' | '\x1e' | '\u{85}' | '\u{2028}' | '\u{2029}') {
+            out.push(&s[start..i]);
+            let mut end = i + c.len_utf8();
+            if c == '\r' {
+                if let Some((_, '\n')) = it.peek() {
+                    it.next();
+                    end += 1;
+                }
+            }
+            start = end;
+        }
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
+/// float(text) of a str: white space around, a sign, digits (any decimal
+/// digits, underscores between them), a point, an exponent; or inf,
+/// infinity, nan in any case. None where Python raises ValueError.
+pub fn parse_float(text: &str) -> Option<f64> {
+    let t = strip(text);
+    let (neg, body) = match t.chars().next() {
+        Some('-') => (true, &t[1..]),
+        Some('+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let lower = body.to_ascii_lowercase();
+    let v = if lower == "inf" || lower == "infinity" {
+        f64::INFINITY
+    } else if lower == "nan" {
+        f64::NAN
+    } else {
+        // digits [. digits] [e [sign] digits], each run of digits with
+        // single underscores between digits
+        let chars: Vec<char> = body.chars().collect();
+        let mut clean = String::new();
+        let mut i = 0;
+        let run = |i: &mut usize, clean: &mut String| -> Option<usize> {
+            let mut n = 0;
+            while *i < chars.len() {
+                let c = chars[*i];
+                if let Some(d) = digit(c) {
+                    clean.push(char::from_digit(d, 10).unwrap());
+                    n += 1;
+                    *i += 1;
+                } else if c == '_' && n > 0 && *i + 1 < chars.len() && digit(chars[*i + 1]).is_some() {
+                    *i += 1;
+                } else {
+                    break;
+                }
+            }
+            Some(n)
+        };
+        let whole = run(&mut i, &mut clean)?;
+        let mut frac = 0;
+        if i < chars.len() && chars[i] == '.' {
+            clean.push('.');
+            i += 1;
+            frac = run(&mut i, &mut clean)?;
+        }
+        if whole + frac == 0 {
+            return None;
+        }
+        if i < chars.len() && (chars[i] == 'e' || chars[i] == 'E') {
+            clean.push('e');
+            i += 1;
+            if i < chars.len() && (chars[i] == '+' || chars[i] == '-') {
+                clean.push(chars[i]);
+                i += 1;
+            }
+            if run(&mut i, &mut clean)? == 0 {
+                return None;
+            }
+        }
+        if i != chars.len() {
+            return None;
+        }
+        clean.parse::<f64>().ok()?
+    };
+    Some(if neg { -v } else { v })
+}
+
+/// repr() of a float as an f-string's {x:.Nf} would not give it: Python's
+/// round(x, n) for a float (the exact value rounded to n decimals, halves
+/// to even, read back as the nearest float).
+pub fn round_to(x: f64, n: u32) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    let bits = x.abs().to_bits();
+    let (e, m) = ((bits >> 52) as i64, bits & ((1 << 52) - 1));
+    let (mant, exp) = if e == 0 { (m, -1074) } else { (m | 1 << 52, e - 1075) };
+    if exp >= 0 {
+        return x; // an integer already
+    }
+    let k = -exp;
+    let q = if k >= 120 {
+        0u128 // far below 10^-n / 2: rounds to 0
+    } else {
+        let p = mant as u128 * 10u128.pow(n);
+        let (q, r) = (p >> k, p & ((1u128 << k) - 1));
+        let half = 1u128 << (k - 1);
+        if r > half || (r == half && q & 1 == 1) { q + 1 } else { q }
+    };
+    let v: f64 = format!("{q}e-{n}").parse().unwrap();
+    if x < 0.0 { -v } else { v }
+}
+
+/// sum() of floats as Python 3.12 and later add them (Neumaier's
+/// compensated sum; 3.11 adds them one by one, which gives the same where
+/// the sums are exact).
+pub fn fsum(xs: impl IntoIterator<Item = f64>) -> f64 {
+    let (mut s, mut c) = (0.0f64, 0.0f64);
+    for x in xs {
+        let t = s + x;
+        if s.abs() >= x.abs() {
+            c += (s - t) + x;
+        } else {
+            c += (x - t) + s;
+        }
+        s = t;
+    }
+    if c != 0.0 && c.is_finite() { s + c } else { s }
 }
 
 /// The bounds of seq[start:stop] (step 1) in a sequence of `len` items:
@@ -266,26 +431,7 @@ pub fn slice(len: usize, start: i64, stop: i64) -> (usize, usize) {
 /// round(x, 6) of a float: x's exact value rounded to six decimals (halves
 /// to even), read back as the nearest float, as CPython does it.
 pub fn round6(x: f64) -> f64 {
-    if !x.is_finite() || x == 0.0 {
-        return x;
-    }
-    let bits = x.abs().to_bits();
-    let (e, m) = ((bits >> 52) as i64, bits & ((1 << 52) - 1));
-    let (mant, exp) = if e == 0 { (m, -1074) } else { (m | 1 << 52, e - 1075) };
-    if exp >= 0 {
-        return x; // an integer already
-    }
-    let k = -exp;
-    let q = if k >= 127 {
-        0u128 // below 2^-53 * 10^6 / 2: rounds to 0
-    } else {
-        let p = mant as u128 * 1_000_000;
-        let (q, r) = (p >> k, p & ((1u128 << k) - 1));
-        let half = 1u128 << (k - 1);
-        if r > half || (r == half && q & 1 == 1) { q + 1 } else { q }
-    };
-    let v: f64 = format!("{q}e-6").parse().unwrap();
-    if x < 0.0 { -v } else { v }
+    round_to(x, 6)
 }
 
 /// int(text, 16): white space around, a sign, an optional 0x, underscores
@@ -375,5 +521,26 @@ mod more_tests {
         assert_eq!(zlib_crc32(b"123456789"), 0xCBF4_3926);
         assert_eq!(slice(10, -3, 100), (7, 10));
         assert_eq!(slice(10, 5, 2), (5, 5));
+    }
+}
+
+/// bytes.decode("utf-8"): the text, or Python's UnicodeDecodeError.
+pub fn decode_utf8(data: &[u8]) -> Result<&str> {
+    match std::str::from_utf8(data) {
+        Ok(text) => Ok(text),
+        Err(e) => {
+            let at = e.valid_up_to();
+            let reason = match e.error_len() {
+                None if data.len() - at > 1 => {
+                    return crate::errors::uncaught("UnicodeDecodeError", format!(
+                        "'utf-8' codec can't decode bytes in position {at}-{}: unexpected end of data", data.len() - 1));
+                }
+                None => "unexpected end of data",
+                Some(_) if matches!(data[at], 0x80..=0xC1 | 0xF5..=0xFF) => "invalid start byte",
+                Some(_) => "invalid continuation byte",
+            };
+            crate::errors::uncaught("UnicodeDecodeError",
+                                    format!("'utf-8' codec can't decode byte {:#04x} in position {at}: {reason}", data[at]))
+        }
     }
 }

@@ -902,6 +902,125 @@ class TestGraphics(Parity):
         self.assertGreater(n, 100)
 
 
+# -- bit rate plans (bdmvkit plan) --------------------------------------------------------
+
+DAY = ("0:00:00 Opening\n0:15:00 - Keynote: the year in review\n1:10:30 – Panel\n2:05:00 — 昼休み\n"
+       "3:00:00: Tutorial, part 1\n4:30:00 Tutorial, part 2\n5:45:15.5 Closing remarks\n")
+
+
+def plan_case(text, *options, name="chapters.txt"):
+    data = text if isinstance(text, bytes) else (json.dumps(text, ensure_ascii=False) if not isinstance(text, str)
+                                                 else text).encode()
+    return Case(["plan", name, *options], {name: data}, python=PYTHON_CLI)
+
+
+def plan_cases():
+    six = ("--duration", "6:00:00")
+    yield "plan, a day of sessions", plan_case(DAY, *six)
+    yield "plan, a day as chapters", plan_case(DAY, *six, "--mode", "chapters")
+    yield "plan, a day on a BD-25", plan_case(DAY, *six, "--disc", "bd25")
+    yield "plan, a day on a BD-25 as chapters", plan_case(DAY, *six, "--disc=bd25", "--mode=chapters")
+    yield "plan, a day on a BD-25 at 4M", plan_case(DAY, *six, "--disc", "bd25", "--floor", "4M")
+    yield "plan, a long day on a BD-25", plan_case(DAY, "--duration", "14:00:00", "--disc", "bd25")
+    yield "plan, a day without its end", plan_case(DAY)
+    for d in ("21600", "21600.5", " 6:00:00 ", "360:00", "1e5", "6:00", "abc", "", "nan", "inf", "-1",
+              "6:00:00.25", "٦:٠٠:٠٠", "１:００:００"):
+        yield f"plan, duration {d!r}", plan_case(DAY, "--duration", d)
+    for f in ("8M", "8000k", "8 Mbit/s", "7.5mbps", "6000000", " 9 M b/s ", "abc", "", "0", "6MB", "1e6",
+              "٨M", "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"
+              "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"
+              "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999"
+              "9999999999999999999999999999999999999999999999999999999999999999999"):
+        yield f"plan, floor {f[:12]!r}", plan_case(DAY, *six, "--floor", f)
+    for a in ("640k", "0", "100M", "10M", "1.5M", "x"):
+        yield f"plan, audio {a!r}", plan_case(DAY, *six, "--audio", a)
+    for r in ("0", "0.1", "0.49", "0.5", "-0.1", "nan", "1e-3"):
+        yield f"plan, reserve {r}", plan_case(DAY, *six, "--reserve", r)
+    # the chapter lines
+    yield "plan, CRLF and blank lines", plan_case(b"\r\n0:00 First\r\n\r\n  10:00   Second  \r\n", "--duration", "1200")
+    yield "plan, CR line ends", plan_case(b"0:00 First\r10:00 Second\r", "--duration", "1200")
+    yield "plan, a BOM", plan_case("\ufeff0:00 First\n10:00 Second\n", "--duration", "1200")
+    yield "plan, out of order", plan_case("10:00 Second\n0:00 First\n5:00 Middle\n", "--duration", "1200")
+    yield "plan, the same start twice", plan_case("0:00 First\n0:00 Again\n", "--duration", "1200")
+    yield "plan, after the duration", plan_case("0:00 First\n30:00 Late\n", "--duration", "1200")
+    yield "plan, a dash for a title", plan_case("0:00 -\n0:10 —  \n", "--duration", "60")
+    yield "plan, separators", plan_case("0:00 - a\n0:10 : b\n0:20 -- c\n0:30 :: d\n0:40 -e\n", "--duration", "60")
+    yield "plan, quotes in a title", plan_case("0:00 It's \"here\"\n", "--duration", "60", "--disc", "bd25",
+                                               "--floor", "999M")
+    yield "plan, ten hours and fractions", plan_case("0:00:00.25 a\n10:00:00.75 b\n", "--duration", "40000")
+    yield "plan, wide digits", plan_case("０:００ 一\n１０:００ 二\n", "--duration", "1200")
+    for bad in ("0:00", "0:0 x", "0:000 x", "1:2:3 x", "x 0:00", "0:00x y", "123:00 x", "0:00.x y", "0:00\x1cx"):
+        yield f"plan, a bad line {bad!r}", plan_case(f"0:00 Fine\n{bad}\n", "--duration", "60")
+    yield "plan, nothing", plan_case("")
+    yield "plan, white space only", plan_case(" \n\t\n\x1c")
+    yield "plan, not UTF-8", plan_case(b"0:00 caf\xe9\n")
+    yield "plan, cut in a character", plan_case(b"0:00 \xe3\x81")
+    yield "plan, a missing file", Case(["plan", "nothing.txt"], python=PYTHON_CLI)
+    yield "plan, a folder", Case(["plan", "d"], {"d/x": b""}, python=PYTHON_CLI)
+    # JSON chapter lists
+    sessions = [{"title": "Opening", "start": 0}, {"title": "Keynote", "start": "0:15:00", "floor": "10M"},
+                {"name": "Panel", "start": 4230.5, "end": "2:00:00"}, {"start": "2:05:00", "floor": 7_500_000},
+                {"title": 5, "start": 10800, "end": 21600.25}]
+    yield "plan, JSON sessions", plan_case(sessions, name="s.json")
+    yield "plan, JSON sessions as chapters", plan_case(sessions, "--mode", "chapters", name="s.json")
+    yield "plan, JSON sessions on a BD-25", plan_case(sessions, "--disc", "bd25", name="s.json")
+    for key in ("sessions", "chapters", "segments"):
+        yield f"plan, JSON {key}", plan_case({key: sessions[:2], "duration": "1:00:00"}, name="s.json")
+    yield "plan, JSON, the duration given twice", plan_case({"sessions": sessions[:2], "duration": 3600},
+                                                             "--duration", "2:00:00", name="s.json")
+    yield "plan, JSON, a null duration", plan_case({"sessions": sessions[:2], "duration": None}, name="s.json")
+    yield "plan, JSON, a list under another key", plan_case({"talks": sessions}, name="s.json")
+    yield "plan, JSON, a list that is not one", plan_case({"sessions": {"a": 1}, "chapters": sessions[:1],
+                                                            "duration": 60}, name="s.json")
+    yield "plan, JSON, a number", plan_case(b" 5", name="s.json")
+    yield "plan, JSON, an empty list", plan_case([], name="s.json")
+    yield "plan, JSON, a session without a start", plan_case([{"title": "x"}], name="s.json")
+    yield "plan, JSON, a session that is a list", plan_case([[0, 10]], name="s.json")
+    for start in (None, True, "abc", [1], {"a": 1}, "1:00:00", " 12 ", "1_000", "1e3", "-5", "infinity"):
+        yield f"plan, JSON start {start!r}", plan_case([{"title": "a", "start": 0}, {"title": "b", "start": start}],
+                                                       "--duration", "99999", name="s.json")
+    for floor in (True, False, 0, None, "x", 6e6, "12M", [1], 1.5e7, "٨M"):
+        yield f"plan, JSON floor {floor!r}", plan_case([{"title": "a", "start": 0, "floor": floor},
+                                                        {"title": "b", "start": 600}], "--duration", "1200",
+                                                       name="s.json")
+    for title in ("", None, 0, 1.5, [1, "a"], {"k": None}, "日本語の題", "tab\there", "\u00a0spaced"):
+        yield f"plan, JSON title {title!r}", plan_case([{"title": title, "start": 0}], "--duration", "60",
+                                                       name="s.json")
+    yield "plan, JSON end before start", plan_case([{"start": 100, "end": 50}], name="s.json")
+    yield "plan, JSON not valid", plan_case(b'[{"start" 0}]', name="s.json")
+    yield "plan, JSON extra data", plan_case(b'[{"start": 0, "end": 5}] x', name="s.json")
+    yield "plan, JSON after white space", plan_case(b'\n\t {"sessions": [{"start": 0, "end": 5}]}', name="s.json")
+    # the share: floors above the others' share, all floors above it
+    mixed = [{"title": "slides", "start": 0}, {"title": "video", "start": 3600, "floor": "30M"},
+             {"title": "more slides", "start": 7200}]
+    yield "plan, a floor above the share", plan_case(mixed, "--duration", "6:00:00", "--disc", "bd25", name="s.json")
+    yield "plan, every floor above the share", plan_case(mixed, "--duration", "6:00:00", "--disc", "bd25",
+                                                         "--floor", "30M", name="s.json")
+    yield "plan, a short disc at the peak", plan_case(mixed, "--duration", "3:00:00", name="s.json")
+    yield "plan, the peak with loud sound", plan_case(mixed, "--duration", "3:00:00", "--audio", "10M",
+                                                      name="s.json")
+    many = "".join(f"{k // 3}:{k % 3 * 20:02d} Talk {k}\n" for k in range(1000))
+    yield "plan, 1000 titles", plan_case(many, "--duration", "20000")
+    yield "plan, 1000 chapters", plan_case(many, "--duration", "20000", "--mode", "chapters")
+    # the command line
+    for argv in (["plan"], ["plan", "a", "b"], ["plan", "a", "--disc"], ["plan", "a", "--disc", "bd30"],
+                 ["plan", "a", "--mode", "x"], ["plan", "a", "--reserve", "x"], ["plan", "a", "--d", "1"],
+                 ["plan", "a", "--bogus"], ["plan", "-h"], ["plan", "a", "--floor", "-x"]):
+        yield f"argv {' '.join(argv)}", Case(argv, {"a": DAY.encode()}, status_only=True, python=PYTHON_CLI)
+    for argv in (["--dis", "bd25"], ["--flo=7M", "--di=bd25"], ["--m", "chapters"], ["--r", "0.05"],
+                 ["--audio", "-5"], ["--du", "6:00:00", "--duration", "5:00:00"], ["--", "x"],
+                 ["--floor", "-1.5"], ["--version"]):
+        yield f"plan a {' '.join(argv)}", Case(["plan", "a", *argv, *six] if "--du" not in argv[0] else
+                                              ["plan", "a", *argv], {"a": DAY.encode(), "x": DAY.encode()},
+                                              python=PYTHON_CLI)
+
+
+@unittest.skipUnless(CARGO, "needs cargo (the Rust toolchain)")
+class TestPlan(Parity):
+    def test_cases(self):
+        self.assertGreater(self.run_cases(plan_cases()), 140)
+
+
 # -- clips encoded by bdmvkit (ffmpeg with libx264) -----------------------------------------
 
 def x264():

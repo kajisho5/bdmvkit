@@ -351,14 +351,14 @@ chapter marks and stream tables; `bdmvkit.hdmv`, the navigation commands,
 `palette`, `picture_palette`, `rle` and `write_sup`, and `forced_flags`,
 `decode` and `unrle`, which read a track back) and the Interactive
 Graphics streams of menus (`bdmvkit.igs`: `ig_stream` with `quantize` and
-`auto_nav`), with every refusal and error of the Python code.
+`auto_nav`) and the bit rate plan of a disc of sessions (`bdmvkit.plan`,
+the `plan` command), with every refusal and error of the Python code.
 
-Not ported yet: `bdmvkit.disc`, `bdmvkit.encode` and `bdmvkit.plan`, with
-the `encode`, `build` and `plan` commands (they run ffmpeg and put the
-ported layers together).
+Not ported yet: `bdmvkit.disc` and `bdmvkit.encode`, with the `encode` and
+`build` commands (they run ffmpeg and put the ported layers together).
 
-The Rust command `bdmvkit` takes `contract [--json]` and `--version` as
-the Python command does, and commands for the ported layers, which
+The Rust command `bdmvkit` takes `plan`, `contract [--json]` and
+`--version` as the Python command does, and commands for the ported layers, which
 `tests/parity_cli.py` gives in Python by calling bdmvkit's own functions:
 `scan CLIP.m2ts [--video-pid N]`, `pids CLIP.m2ts`, `retype CLIP.m2ts
 PID TYPE [PID TYPE ...] [--chunk BYTES]`, `program SPEC.json OUT
@@ -366,7 +366,7 @@ PID TYPE [PID TYPE ...] [--chunk BYTES]`, `program SPEC.json OUT
 `OUT/BDMV`), `sup SPEC.json OUT` (a subtitle track from cues of RGBA
 frames or index pictures), `readsup FILE.sup` (a track read back) and `ig
 SPEC.json OUT` (a menu's buttons from RGBA pictures).
-`tests/test_rust_parity.py` runs both on the same inputs, 662 command
+`tests/test_rust_parity.py` runs both on the same inputs, 808 command
 lines (clips made byte by byte, broken ones among them, and clips encoded
 by bdmvkit with ffmpeg: 1080p and 1080i, AC-3, LPCM and DTS, 32 sound
 tracks, subtitles, a menu and a pop-up menu; programs with titles,
@@ -375,7 +375,9 @@ pop-up menus, transitions and every refusal of the checks; subtitle cues
 close together, forced, empty, cut short, of many colours and of bad
 colours; tracks cut and broken at every kind of segment, and one ffmpeg
 read out of a clip; menus of buttons with and without their arrows, of
-many colours, and their refusals; pictures ffmpeg drew), and checks that
+many colours, and their refusals; pictures ffmpeg drew; chapter lists as
+text and as JSON, of every form and every mistake `plan` reads, with
+their options), and checks that
 they give the same bytes: every file written or changed, standard output
 and the error messages.
 
@@ -395,10 +397,12 @@ CPUs, Intel Xeon @ 2.10GHz, Python 3.13):
 | `program` | one title of it, a chapter a minute | 0.39 s | 0.10 s |
 | `sup` | 120 cues of HD text frames (ffmpeg's drawtext) | 10.94 s | 0.80 s |
 | `ig` | 8 buttons of 400 x 100, three states of many colours | 1.24 s | 0.13 s |
+| `plan` | 1000 sessions on a BD-25, below their floors | 0.15 s | 0.02 s |
 
 The Python code looks only at the packets that start a PES packet, so both
 spend much of their time on the clip reading the file; on the pictures the
-Python code works a pixel at a time.
+Python code works a pixel at a time. A plan takes Python little more than
+its start-up.
 
 The Python package is still the one released to PyPI and the one oncemore
 uses; the Rust crate is not published.

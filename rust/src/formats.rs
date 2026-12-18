@@ -6,6 +6,8 @@ use crate::py::Num;
 
 pub const VERSION: &[u8] = b"0200";
 pub const TS_RATE: i64 = 48_000_000 / 8;
+/// primary video limit
+pub const MAX_VIDEO_BPS: i64 = 40_000_000;
 
 pub const VIDEO_PID: i64 = 0x1011;
 pub const AUDIO_PID: i64 = 0x1100;
