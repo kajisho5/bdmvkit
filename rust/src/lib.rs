@@ -1,5 +1,5 @@
-//! bdmvkit in Rust: the parts of the Python package ported so far, each
-//! giving the same bytes as the Python code (tests/test_rust_parity.py).
+//! bdmvkit in Rust: the Python package ported, every part giving the same
+//! bytes as the Python code (tests/test_rust_parity.py).
 //!
 //! * `m2ts`: reading a BDAV transport stream back (key frames, the span of
 //!   its pictures, its program map table) and retyping its streams in place.
@@ -9,9 +9,13 @@
 //! * `pgs`: subtitle tracks (PGS streams) and reading them back; `igs`:
 //!   the Interactive Graphics streams of menus' buttons.
 //! * `plan`: the bit rates of a disc of sessions from a chapter list.
+//! * `encode` and `disc`: clips and menus encoded with ffmpeg, and a BDMV
+//!   folder built from them (the `encode` and `build` commands).
 
 pub mod clip;
 pub mod contract;
+pub mod disc;
+pub mod encode;
 pub mod errors;
 pub mod formats;
 pub mod hdmv;

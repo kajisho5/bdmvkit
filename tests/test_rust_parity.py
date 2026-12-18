@@ -92,11 +92,13 @@ def same_exception(rust, python):
 
 
 class Case:
-    def __init__(self, argv, files=None, status_only=False, python=None):
+    def __init__(self, argv, files=None, status_only=False, python=None, path=None):
         self.argv = argv
         self.files = dict(files or {})      # name -> bytes, or a path to copy
         self.status_only = status_only
         self.python = python                # the Python command, when not the driver
+        self.path = path                    # PATH for the run (the ffmpeg wrappers), its folder named <cwd> in
+                                            # standard output and error
 
 
 def snapshot(d):
@@ -114,8 +116,15 @@ def run(cmd, case, d):
             p.write_bytes(data)
     env = {k: v for k, v in os.environ.items() if k not in ("COLUMNS", "LINES")}
     env.update(PYTHONPATH=str(ROOT), PYTHONIOENCODING="utf-8", PYTHONDONTWRITEBYTECODE="1")
+    if case.path is not None:
+        env["PATH"] = case.path
     t = time.perf_counter()
     r = subprocess.run(cmd + case.argv, cwd=d, env=env, capture_output=True, stdin=subprocess.DEVNULL)
+    if case.path is not None:
+        here = str(d).encode()
+        r.stdout, r.stderr = r.stdout.replace(here, b"<cwd>"), r.stderr.replace(here, b"<cwd>")
+        # (ffmpeg's messages name the address of what logs them: "[mpegts @ 0x55e54e2b4c00]")
+        r.stderr = re.sub(rb"@ 0x[0-9a-f]+\]", b"@ 0x?]", r.stderr)
     return r, snapshot(d), time.perf_counter() - t
 
 
@@ -1145,6 +1154,210 @@ class TestFfmpeg(Parity):
             names = ffmpeg_fixtures(fx)
             n = self.run_cases(ffmpeg_cases(fx, names))
         self.assertGreater(n, 90)
+
+
+# -- the commands that run ffmpeg: encode and build ------------------------------------------
+
+WRAPPER = """#!{python} -I
+# {name} as bdmvkit runs it: its arguments logged to tools.log in the
+# working folder (that folder and bdmvkit's temporary folders named
+# <cwd> and <tmp>), then the real {name}
+import json, os, re, sys
+cwd = os.getcwd()
+args = [re.sub({tmp!r}, "<tmp>", a.replace(cwd, "<cwd>")) for a in sys.argv[1:]]
+with open(os.path.join(cwd, "tools.log"), "a", encoding="utf-8") as f:
+    f.write("{name} " + json.dumps(args) + "\\n")
+os.execv({real!r}, [{real!r}] + sys.argv[1:])
+"""
+
+
+def tool_fixtures(fx):
+    """Clips bdmvkit encodes, sources, pictures and sound, and a folder of
+    ffmpeg and ffprobe wrappers that log how they are called."""
+    from bdmvkit import pgs
+    from bdmvkit.encode import AudioTrack, encode_clip
+    tools = fx / "bin"
+    tools.mkdir()
+    tmp = re.escape(tempfile.gettempdir()) + r"/bdmvkit-[a-z0-9_]{8}"
+    for name in ("ffmpeg", "ffprobe"):
+        w = tools / name
+        w.write_text(WRAPPER.format(python=sys.executable, name=name, tmp=tmp, real=shutil.which(name)))
+        w.chmod(0o755)
+    (fx / "none").mkdir()
+
+    def enc(name, seconds, rate="24000/1001", fps=(24000, 1001), **kw):
+        src = source(fx / f"{name}.mp4", seconds, rate)
+        encode_clip(src, str(fx / f"{name}.m2ts"), fps=fps, fast=True, **kw)
+        os.remove(src)
+
+    enc("p24", 3, chapters=[0, 1, 2])
+    enc("i25", 2, "25", (25, 1))
+    enc("two", 2, audio=[AudioTrack(), AudioTrack(None, "lpcm")])
+    W, H = 1920, 1080
+    rgba = bytearray(W * H * 4)
+    for y in range(900, 960):
+        rgba[4 * (y * W + 800):4 * (y * W + 1120)] = bytes([255, 255, 255, 255]) * 320
+    sup = str(fx / "sub.sup")
+    pgs.write_sup(sup, [(0.5, 1.5, pgs.indexed(bytes(rgba), W, H), pgs.palette("#FFFFFF", "#000000"))], (W, H))
+    enc("subs", 2, sups=[sup])
+    os.remove(sup)
+    source(fx / "src.mp4", 2)
+    source(fx / "quiet.mp4", 2, tone=False)
+    source(fx / "src25.mp4", 2, "25")
+    source(fx / "motion.mp4", 2, size="320x180")
+    ffmpeg("-f", "lavfi", "-i", "sine=f=330:d=2:r=48000", str(fx / "music.wav"))
+    for name, colour, size in (("bg.png", "navy", "320x180"), ("btn.png", "red", "120x60"),
+                               ("btn2.png", "green", "120x60"), ("btn3.png", "yellow", "60x30"),
+                               ("wide.png", "white", "2000x60")):
+        ffmpeg("-f", "lavfi", "-i", f"color=c={colour}:s={size}", "-frames:v", "1", str(fx / name))
+    (fx / "notapicture.png").write_bytes(b"not a picture")
+
+
+def tool_cases(fx):
+    path = f"{fx / 'bin'}:{os.environ.get('PATH', '')}"
+    media = {n: fx / n for n in ("src.mp4", "quiet.mp4", "src25.mp4", "motion.mp4", "music.wav", "bg.png",
+                                 "btn.png", "btn2.png", "btn3.png", "wide.png", "notapicture.png")}
+
+    def encode(*argv, path=path):
+        return Case(["encode", *argv], media, python=PYTHON_CLI, path=path)
+
+    yield "encode, chapters", encode("src.mp4", "out.m2ts", "--fast", "--chapters", "0,1,1.5")
+    yield "encode, a source without sound", encode("quiet.mp4", "out.m2ts", "--fast")
+    yield "encode, 25 fps", encode("src25.mp4", "out.m2ts", "--fps", "25", "--fast", "--chapters", " 0.5 , ,1")
+    yield "encode, 29.97 fps", encode("src.mp4", "out.m2ts", "--fps=30000/1001", "--fa")
+    yield "encode, at medium", encode("src.mp4", "out.m2ts", "--chapters", "1")
+    yield "encode, chapters out of order", encode("src.mp4", "out.m2ts", "--fast", "--chapters", "1.5,0.25,-1,nan,0")
+    yield "encode, a chapter at infinity", encode("src.mp4", "out.m2ts", "--fast", "--chapters", "inf")
+    yield "encode, 24 fps", encode("src.mp4", "out.m2ts", "--fps", "24")
+    yield "encode, 60 fps", encode("src.mp4", "out.m2ts", "--fps", "60/1")
+    yield "encode, fps not a number", encode("src.mp4", "out.m2ts", "--fps", "x")
+    yield "encode, fps 25.0", encode("src.mp4", "out.m2ts", "--fps", "25.0")
+    yield "encode, a chapter not a number", encode("src.mp4", "out.m2ts", "--chapters", "1,x")
+    yield "encode, a missing source", encode("nothing.mp4", "out.m2ts", "--fast")
+    yield "encode, a picture", encode("bg.png", "out.m2ts", "--fast")
+    yield "encode, into a missing folder", encode("src.mp4", "no/out.m2ts", "--fast")
+    yield "encode, without ffmpeg", encode("src.mp4", "out.m2ts", path=str(fx / "none"))
+    for argv in ([], ["a"], ["a", "b", "c"], ["a", "b", "--fast=1"], ["a", "b", "--f", "25"], ["-h"],
+                 ["a", "b", "--chapters"], ["a", "b", "--bogus"]):
+        yield f"argv encode {' '.join(argv)}", Case(["encode", *argv], python=PYTHON_CLI, status_only=True)
+
+    clips = {"p24.m2ts": fx / "p24.m2ts", "i25.m2ts": fx / "i25.m2ts", "two.m2ts": fx / "two.m2ts",
+             "subs.m2ts": fx / "subs.m2ts"}
+
+    def build(spec, *argv, name="disc.json", files=None, path=path):
+        data = spec if isinstance(spec, bytes) else json.dumps(spec).encode()
+        return Case(["build", name, "out", *argv], {**media, **clips, **(files or {}), name: data},
+                    python=PYTHON_CLI, path=path)
+
+    t24 = {"clip": "p24.m2ts", "chapters": [0, 1, 2]}
+    btn = {"id": "play", "x": 160, "y": 700, "selected": "btn.png", "action": "title:1"}
+    main = {"id": "main", "background": "bg.png", "buttons": [btn]}
+    yield "build, one title", build({"titles": [t24]})
+    yield "build, two titles one after the other", build({"titles": [t24, {"clip": "two.m2ts", "audio": [
+        ["ac3", 2, "en"], ["lpcm", 2, "ja"]], "default_audio": 2}]})
+    yield "build, each on its own", build({"titles": [t24, {"clip": "i25.m2ts", "fps": "25"}], "play_all": False})
+    yield "build, a menu", build({"titles": [{**t24, "end": "menu:main"}], "menus": [main]}, "--fast")
+    yield "build, a menu at medium", build({"titles": [t24], "menus": [main]})
+    yield "build, two menus of many buttons", build({"titles": [t24, {"clip": "two.m2ts", "audio": [
+        ["ac3", 2, "en"], ["lpcm", 2, "ja"]]}], "menus": [
+        {**main, "buttons": [btn, {"id": "two", "x": 400, "y": 700, "selected": "btn.png", "activated": "btn2.png",
+                                    "normal": "btn3.png", "action": "title:2"},
+                             {"id": "more", "x": 640, "y": 700.9, "selected": "btn2.png", "action": "menu:more",
+                              "nav": {"left": "two"}},
+                             {"id": "sound", "x": "880", "y": 700, "selected": "btn3.png", "audio": 2,
+                              "action": "title:2", "override": "menu:main"}],
+         "default": "two", "prohibit": ["menu_call"]},
+        {"id": "more", "background": "bg.png", "fps": "24000/1001",
+         "buttons": [{"id": "back", "x": 0, "y": 0, "selected": "btn.png", "action": "menu:main", "auto": True}],
+         "loop": 2, "end": "menu:main", "still": True}], "first_play": "title:1", "title_key": "menu:more"},
+        "--fast")
+    yield "build, a moving menu", build({"titles": [t24], "menus": [
+        {**main, "background": "motion.mp4", "loop_point": 0.5, "loop": 2, "end": "title:1"}]}, "--fast")
+    yield "build, a moving menu played once", build({"titles": [t24], "menus": [
+        {**main, "background": "motion.mp4", "still": True}]}, "--fast")
+    yield "build, a menu with music", build({"titles": [t24], "menus": [{**main, "music": "music.wav"}]}, "--fast")
+    yield "build, a menu with music, 1.5 s", build({"titles": [t24], "menus": [
+        {**main, "music": "music.wav", "seconds": 1.5, "loop_point": 1}]}, "--fast")
+    yield "build, a 25 fps menu", build({"titles": [{"clip": "i25.m2ts", "fps": "25"}], "menus": [
+        {**main, "fps": "25/1"}]}, "--fast")
+    yield "build, a pop-up menu", build({"titles": [
+        {"clip": "subs.m2ts", "subtitles": ["en"], "popup": {"buttons": [
+            {"id": "sub", "x": 100, "y": 900, "selected": "btn.png", "action": "subtitle:1"},
+            {"id": "off", "x": 300, "y": 900, "selected": "btn2.png", "action": "subtitle:0"},
+            {"id": "again", "x": 500, "y": 900, "selected": "btn3.png", "action": "chapter:1:1"}],
+            "default": "off"}}]}, "--fast")
+    yield "build, a pop-up menu and a menu", build({"titles": [
+        {**t24, "popup": {"buttons": [{"id": "m", "x": 10, "y": 10, "selected": "btn.png", "action": "menu:main"}]}},
+        {"clip": "two.m2ts", "audio": [["ac3", 2, "en"], ["lpcm", 2, "ja"]], "popup": {"buttons": [
+            {"id": "s", "x": 10, "y": 10, "selected": "btn.png", "action": "audio:2"}]}}], "menus": [main]}, "--fast")
+    yield "build, playlists", build({"titles": [t24, {"clip": "two.m2ts", "audio": [["ac3", 2, "en"], ["lpcm", 2]]}],
+                                     "playlists": [{"id": "all", "items": [1, [2], [1, 2], [1, 0, 2], True]},
+                                                   {"id": "mix", "items": [1, 2], "order": "shuffle",
+                                                    "end": "title:1"}],
+                                     "first_play": "playlist:all"})
+    # refusals and errors
+    yield "build, no titles", build({})
+    yield "build, a title without its clip", build({"titles": [{"chapters": [0]}]})
+    yield "build, a missing clip", build({"titles": [{"clip": "nothing.m2ts"}]})
+    yield "build, 24 fps", build({"titles": [{**t24, "fps": 24}]})
+    yield "build, fps 25.0", build({"titles": [{**t24, "fps": 25.0}]})
+    yield "build, an unknown codec", build({"titles": [{**t24, "audio": [["mp3", 2, "en"]]}]})
+    yield "build, a codec that is a number", build({"titles": [{**t24, "audio": [[5, 2, "en"]]}]})
+    yield "build, a codec as a word", build({"titles": [{**t24, "audio": ["ac3"]}]})
+    yield "build, a track of two values", build({"titles": [{**t24, "audio": [["ac3", 2]]}]})
+    yield "build, a track at 96 kHz", build({"titles": [{**t24, "audio": [["ac3", 2, "en", 96000]]}]})
+    yield "build, no tracks", build({"titles": [{**t24, "audio": []}]})
+    yield "build, default track 3", build({"titles": [{**t24, "default_audio": 3}]})
+    yield "build, a subtitle track not in the clip", build({"titles": [{**t24, "subtitles": ["en"]}]})
+    yield "build, a sound track not in the clip", build({"titles": [{**t24, "audio": [["ac3", 2, "en"]] * 2}]})
+    yield "build, a playlist twice", build({"titles": [t24], "playlists": [{"id": "a", "items": [1]}] * 2})
+    yield "build, a playlist without items", build({"titles": [t24], "playlists": [{"id": "a"}]})
+    yield "build, a menu without buttons", build({"titles": [t24], "menus": [{**main, "buttons": []}]})
+    yield "build, a menu twice", build({"titles": [t24], "menus": [main, main]})
+    yield "build, a menu without its background", build({"titles": [t24], "menus": [
+        {"id": "main", "buttons": [btn]}]})
+    yield "build, a loop point before the start", build({"titles": [t24], "menus": [{**main, "loop_point": -1}]})
+    yield "build, a still menu's loop point", build({"titles": [t24], "menus": [
+        {**main, "loop_point": 1, "still": True}]})
+    yield "build, a button outside the frame", build({"titles": [t24], "menus": [
+        {**main, "buttons": [{**btn, "x": 1850}]}]}, "--fast")
+    yield "build, a picture wider than the frame", build({"titles": [t24], "menus": [
+        {**main, "buttons": [{**btn, "x": 0, "selected": "wide.png"}]}]}, "--fast")
+    yield "build, a missing picture", build({"titles": [t24], "menus": [
+        {**main, "buttons": [{**btn, "selected": "nothing.png"}]}]}, "--fast")
+    yield "build, a file that is not a picture", build({"titles": [t24], "menus": [
+        {**main, "buttons": [{**btn, "activated": "notapicture.png"}]}]}, "--fast")
+    yield "build, a missing background", build({"titles": [t24], "menus": [{**main, "background": "no.png"}]},
+                                               "--fast")
+    # (a background ffmpeg cannot read, as a still picture, makes ffmpeg run on: no case)
+    yield "build, missing music", build({"titles": [t24], "menus": [{**main, "music": "no.wav"}]}, "--fast")
+    yield "build, a button without x", build({"titles": [t24], "menus": [
+        {**main, "buttons": [{"id": "a", "y": 0, "selected": "btn.png"}]}]})
+    yield "build, x not a number", build({"titles": [t24], "menus": [{**main, "buttons": [{**btn, "x": "left"}]}]})
+    yield "build, a pop-up menu without buttons", build({"titles": [{**t24, "popup": {"buttons": []}}]})
+    yield "build, an unknown action", build({"titles": [t24], "menus": [
+        {**main, "buttons": [{**btn, "action": "title:9"}]}]}, "--fast")
+    yield "build, without ffmpeg", build({"titles": [t24], "menus": [main]}, path=str(fx / "none"))
+    yield "build, without ffmpeg, no menus", build({"titles": [t24]}, path=str(fx / "none"))
+    yield "build, into a file", build({"titles": [t24]}, files={"out": b"x"})
+    yield "build, a missing description", Case(["build", "nothing.json", "out"], python=PYTHON_CLI, path=path)
+    yield "build, a description not JSON", build(b'{"titles": [}')
+    yield "build, a description with a BOM", build(b'\xef\xbb\xbf{"titles": []}')
+    yield "build, a description not UTF-8", build(b'{"titles": "\xe9"}')
+    yield "build, CRLF line ends", build(b'{\r\n"titles": [{"clip": "p24.m2ts"}]\r\n}')
+    yield "build, a description in a folder", build({"titles": [{"clip": "../p24.m2ts"}]}, name="d/disc.json")
+    for argv in ([], ["a"], ["a", "b", "c"], ["a", "b", "--fast=1"], ["-h"], ["a", "b", "--bogus"]):
+        yield f"argv build {' '.join(argv)}", Case(["build", *argv], python=PYTHON_CLI, status_only=True)
+
+
+@unittest.skipUnless(CARGO and ENCODE_OK, "needs cargo and ffmpeg with libx264")
+class TestTools(Parity):
+    def test_cases(self):
+        with tempfile.TemporaryDirectory(prefix="bdmvkit-parity-tools-") as tmp:
+            fx = Path(tmp)
+            tool_fixtures(fx)
+            n = self.run_cases(tool_cases(fx))
+        self.assertGreater(n, 80)
 
 
 if __name__ == "__main__":

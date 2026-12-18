@@ -190,15 +190,15 @@ python -m unittest discover -s tests -t .
 
 ファイルのうち内容が決まっているバイトも確かめています。
 
-## Rust 実装（一部）
+## Rust 実装
 
-`rust/` には、bdmvkit の一部を Rust で書いたもう一つの実装があります（標準ライブラリだけで、ほかのクレートは使いません）。bdmvkit 自身の Python のソースから移したもので、oncemore の Rust 移行計画のフェーズ 3 にあたります。まだ一部だけです。入っている部分は全部そろっていてバイト単位で確かめてあり、それ以外は Python だけにあります。
+`rust/` には、bdmvkit を Rust で書いたもう一つの実装があります（標準ライブラリだけで、ほかのクレートは使いません）。bdmvkit 自身の Python のソースから移したもので、oncemore の Rust 移行計画のフェーズ 3 にあたります。コマンドはすべて移してあり、バイト単位で確かめてあります。どのコマンドも使わないライブラリのオプションがいくつか、まだ Python だけにあります（下記）。
 
-移したもの：クリップの読み戻し（`bdmvkit.m2ts`。クリップ情報とチャプターマークのもとになるキーフレームと映像の範囲を読む `scan_m2ts`、プログラムマップテーブルのストリームを読む `stream_pids`、ストリームの種類を少しずつ読みながらその場で書き換えてセクションの CRC を作り直す `set_stream_types`）、プログラムからディスクのナビゲーションを書く部分（`bdmvkit.nav.write_program` と、それが使うもの：タイトル、プレイリスト、メニューとその検査の `bdmvkit.program`、EP マップを含むクリップ情報の `bdmvkit.clip`、チャプターマークとストリーム表を含むプレイリストの `bdmvkit.playlist`、ナビゲーション命令と `index.bdmv`・`MovieObject.bdmv` の `bdmvkit.hdmv`、`bdmvkit.uops` と `bdmvkit.formats`）、PGS 字幕（`bdmvkit.pgs`。`timeline`、`indexed`、`palette`、`picture_palette`、`rle`、`write_sup` と、トラックを読み戻す `forced_flags`、`decode`、`unrle`）、メニューの Interactive Graphics ストリーム（`bdmvkit.igs`。`quantize` と `auto_nav` を含む `ig_stream`）、セッションを集めたディスクのビットレート計画（`bdmvkit.plan`、`plan` コマンド）。Python のコードが出す拒否とエラーもすべて同じです。
+移したもの：クリップの読み戻し（`bdmvkit.m2ts`。クリップ情報とチャプターマークのもとになるキーフレームと映像の範囲を読む `scan_m2ts`、プログラムマップテーブルのストリームを読む `stream_pids`、ストリームの種類を少しずつ読みながらその場で書き換えてセクションの CRC を作り直す `set_stream_types`）、プログラムからディスクのナビゲーションを書く部分（`bdmvkit.nav.write_program` と、それが使うもの：タイトル、プレイリスト、メニューとその検査の `bdmvkit.program`、EP マップを含むクリップ情報の `bdmvkit.clip`、チャプターマークとストリーム表を含むプレイリストの `bdmvkit.playlist`、ナビゲーション命令と `index.bdmv`・`MovieObject.bdmv` の `bdmvkit.hdmv`、`bdmvkit.uops` と `bdmvkit.formats`）、PGS 字幕（`bdmvkit.pgs`。`timeline`、`indexed`、`palette`、`picture_palette`、`rle`、`write_sup` と、トラックを読み戻す `forced_flags`、`decode`、`unrle`）、メニューの Interactive Graphics ストリーム（`bdmvkit.igs`。`quantize` と `auto_nav` を含む `ig_stream`）、セッションを集めたディスクのビットレート計画（`bdmvkit.plan`、`plan` コマンド）、エンコードとディスクの組み立て（`bdmvkit.encode` と `bdmvkit.disc`、`encode`・`build` コマンド。ffmpeg と ffprobe のコマンドラインも呼ぶ順番も同じで、メニューとポップアップメニューのクリップと BDMV フォルダーを作ります）。Python のコードが出す拒否とエラーもすべて同じです。
 
-まだ移していないもの：`bdmvkit.disc`、`bdmvkit.encode` と、`encode`・`build` コマンド（ffmpeg を動かし、移した部分を組み合わせるところです）。
+まだ Python だけにあるもの：`encode` コマンドが使わない `encode.encode_clip` のオプション（複数の音声トラック、LPCM やそのままコピーする音声、字幕ストリーム、平均ビットレート）と、`build` が使わない `Disc` の強制字幕トラックと `move`。
 
-Rust のコマンド `bdmvkit` は、`plan`、`contract [--json]`、`--version` を Python のコマンドと同じように受け付けます。移した部分には専用のコマンドがあり、`tests/parity_cli.py` が bdmvkit 自身の関数を呼んで同じものを Python で用意しています：`scan CLIP.m2ts [--video-pid N]`、`pids CLIP.m2ts`、`retype CLIP.m2ts PID TYPE [PID TYPE ...] [--chunk BYTES]`、`program SPEC.json OUT [--move]`（JSON で書いたプログラム。クリップは `OUT/BDMV` にコピーするか移します）、`sup SPEC.json OUT`（RGBA のフレームかインデックスの画像のキューから字幕トラックを作る）、`readsup FILE.sup`（トラックを読み戻す）、`ig SPEC.json OUT`（RGBA の画像からメニューのボタンを作る）。`tests/test_rust_parity.py` は両方を同じ入力で 808 通りのコマンドラインについて動かし（1 バイトずつ組み立てたクリップと、その壊れたもの、bdmvkit が ffmpeg でエンコードしたクリップ：1080p と 1080i、AC-3・LPCM・DTS、32 本の音声トラック、字幕、メニューとポップアップメニュー。プログラムは、タイトル、チャプター、順番どおり・ランダム・シャッフルのプレイリスト、静止したメニューと動くメニュー、ポップアップメニュー、つなぎの映像、検査が出す拒否のすべて。字幕は、間の詰まったキュー、強制表示、空のもの、途中で切れたもの、色の多いもの、色の書き方が正しくないもの。あらゆる種類のセグメントで切れたり壊れたりしたトラックと、ffmpeg がクリップから取り出したトラック。矢印の行き先のあるボタンとないボタン、色の多いボタンのメニューと、その拒否。ffmpeg が描いた画像。テキストと JSON のチャプターリストを、`plan` が読むあらゆる形と誤りについて、オプションとともに）、書いたり書き換えたりしたすべてのファイル、標準出力、エラーメッセージが同じバイトになることを確かめます。
+Rust のコマンド `bdmvkit` は、`encode`、`build`、`plan`、`contract [--json]`、`--version` を Python のコマンドと同じように受け付けます。移した部分には専用のコマンドがあり、`tests/parity_cli.py` が bdmvkit 自身の関数を呼んで同じものを Python で用意しています：`scan CLIP.m2ts [--video-pid N]`、`pids CLIP.m2ts`、`retype CLIP.m2ts PID TYPE [PID TYPE ...] [--chunk BYTES]`、`program SPEC.json OUT [--move]`（JSON で書いたプログラム。クリップは `OUT/BDMV` にコピーするか移します）、`sup SPEC.json OUT`（RGBA のフレームかインデックスの画像のキューから字幕トラックを作る）、`readsup FILE.sup`（トラックを読み戻す）、`ig SPEC.json OUT`（RGBA の画像からメニューのボタンを作る）。`tests/test_rust_parity.py` は両方を同じ入力で 892 通りのコマンドラインについて動かし（1 バイトずつ組み立てたクリップと、その壊れたもの、bdmvkit が ffmpeg でエンコードしたクリップ：1080p と 1080i、AC-3・LPCM・DTS、32 本の音声トラック、字幕、メニューとポップアップメニュー。プログラムは、タイトル、チャプター、順番どおり・ランダム・シャッフルのプレイリスト、静止したメニューと動くメニュー、ポップアップメニュー、つなぎの映像、検査が出す拒否のすべて。字幕は、間の詰まったキュー、強制表示、空のもの、途中で切れたもの、色の多いもの、色の書き方が正しくないもの。あらゆる種類のセグメントで切れたり壊れたりしたトラックと、ffmpeg がクリップから取り出したトラック。矢印の行き先のあるボタンとないボタン、色の多いボタンのメニューと、その拒否。ffmpeg が描いた画像。テキストと JSON のチャプターリストを、`plan` が読むあらゆる形と誤りについて、オプションとともに。`encode` と `build` は、呼ばれるたびに引数をファイルに書き残す ffmpeg と ffprobe のラッパーを通して動かし、そのファイルもほかのファイルと同じように比べます：音声のあるソースとないソースをすべてのフレームレートで、タイトル、プレイリスト、静止したメニュー・動くメニュー・音楽つきのメニュー、ポップアップメニューのディスクを、その拒否と ffmpeg のエラーとともに）、書いたり書き換えたりしたすべてのファイル、標準出力、エラーメッセージが同じバイトになることを確かめます。
 
 ```sh
 cargo build --release --manifest-path rust/Cargo.toml   # rust/target/release/bdmvkit
@@ -210,14 +210,16 @@ python rust/tools/bench.py --minutes 3                  # 1 本のクリップ�
 
 | コマンド | 入力 | Python | Rust |
 |---|---|---|---|
-| `scan` | 20 Mbit/s で 3 分の 1080p クリップ（456 MiB） | 0.40 秒 | 0.10 秒 |
-| `retype` | 同じクリップのコピーを書き換える | 0.62 秒 | 0.14 秒 |
-| `program` | その 1 タイトル。1 分ごとにチャプター | 0.39 秒 | 0.10 秒 |
-| `sup` | HD のテキストフレームのキュー 120 個（ffmpeg の drawtext） | 10.94 秒 | 0.80 秒 |
-| `ig` | 400 x 100 のボタン 8 個。3 つの状態とも色が多い | 1.24 秒 | 0.13 秒 |
-| `plan` | BD-25 に 1000 個のセッション。下限を下回る | 0.15 秒 | 0.02 秒 |
+| `scan` | 20 Mbit/s で 3 分の 1080p クリップ（456 MiB） | 0.45 秒 | 0.12 秒 |
+| `retype` | 同じクリップのコピーを書き換える | 0.72 秒 | 0.16 秒 |
+| `program` | その 1 タイトル。1 分ごとにチャプター | 0.40 秒 | 0.11 秒 |
+| `sup` | HD のテキストフレームのキュー 120 個（ffmpeg の drawtext） | 11.84 秒 | 0.95 秒 |
+| `ig` | 400 x 100 のボタン 8 個。3 つの状態とも色が多い | 1.35 秒 | 0.11 秒 |
+| `plan` | BD-25 に 1000 個のセッション。下限を下回る | 0.11 秒 | 0.01 秒 |
+| `encode` | 30 秒の 1080p のソース。`--fast` | 5.58 秒 | 5.42 秒 |
+| `build` | 3 分のクリップを 1 タイトルに、4 個のボタンのメニュー。`--fast` | 1.89 秒 | 1.53 秒 |
 
-Python のコードは PES パケットの始まりのパケットしか見ないので、クリップではどちらも時間の多くはファイルの読み込みにかかっています。画像では Python のコードは 1 画素ずつ処理します。計画では Python の時間はほとんどが起動にかかります。
+Python のコードは PES パケットの始まりのパケットしか見ないので、クリップではどちらも時間の多くはファイルの読み込みにかかっています。画像では Python のコードは 1 画素ずつ処理します。計画では Python の時間はほとんどが起動にかかります。`encode` と `build` の時間はほとんどが ffmpeg のもので、どちらも同じです。
 
 PyPI で公開しているのも oncemore が使っているのも、引き続き Python のパッケージです。Rust のクレートは公開していません。
 
