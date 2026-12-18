@@ -8,6 +8,7 @@
 //!   MovieObject.bdmv) written from a program.
 //! * `pgs`: subtitle tracks (PGS streams) and reading them back; `igs`:
 //!   the Interactive Graphics streams of menus' buttons.
+//! * `plan`: the bit rates of a disc of sessions from a chapter list.
 
 pub mod clip;
 pub mod contract;
@@ -19,6 +20,7 @@ pub mod json;
 pub mod m2ts;
 pub mod nav;
 pub mod pgs;
+pub mod plan;
 pub mod playlist;
 pub mod program;
 pub mod py;

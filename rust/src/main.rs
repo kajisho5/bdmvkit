@@ -12,7 +12,7 @@
 //!
 //! A BdmvError or an OSError is printed as `bdmvkit: ...` (exit status 1);
 //! an exception Python would not catch, as a traceback's last line. The
-//! Python command's `encode`, `build` and `plan` are not ported.
+//! Python command's `plan` is ported; `encode` and `build` are not.
 
 use std::io::Write;
 use std::process::ExitCode;
@@ -24,6 +24,7 @@ use bdmvkit::igs;
 use bdmvkit::m2ts;
 use bdmvkit::nav;
 use bdmvkit::pgs;
+use bdmvkit::plan;
 use bdmvkit::program::{Audio, Button, Menu, Playlist, PlaylistItem, Program, Subtitle, Title};
 use bdmvkit::py::{repr_str, Num};
 
@@ -62,7 +63,11 @@ fn bdmvkit_main(args: &[String]) -> ExitCode {
             }
             "--json" if command == Some("contract") => {}
             "contract" if command.is_none() => command = Some("contract"),
-            "encode" | "build" | "plan" if command.is_none() => {
+            "plan" if command.is_none() => {
+                let at = args.iter().position(|x| x == "plan").unwrap();
+                return plan_main(&args[at + 1..]);
+            }
+            "encode" | "build" if command.is_none() => {
                 eprintln!("{PROG}: {a} is not ported to Rust; the Python package has it");
                 return ExitCode::from(2);
             }
@@ -77,6 +82,163 @@ fn bdmvkit_main(args: &[String]) -> ExitCode {
     }
     print!("{}", bdmvkit::contract::CONTRACT);
     ExitCode::SUCCESS
+}
+
+const PLAN_USAGE: &str = "plan [-h] [--disc {bd25,bd50}] [--mode {titles,chapters}] [--floor FLOOR] \
+[--audio AUDIO] [--duration DURATION] [--reserve RESERVE] chapters";
+
+/// argparse's test for an argument that is a negative number, not an option.
+fn negative_number(a: &str) -> bool {
+    let Some(rest) = a.strip_prefix('-') else { return false };
+    let (int, frac) = match rest.split_once('.') {
+        Some((i, f)) => (i, Some(f)),
+        None => (rest, None),
+    };
+    let digits = |t: &str| t.bytes().all(|c| c.is_ascii_digit());
+    match frac {
+        None => !int.is_empty() && digits(int),
+        Some(f) => !f.is_empty() && digits(int) && digits(f),
+    }
+}
+
+/// `bdmvkit plan ...`, its arguments read as argparse reads them.
+fn plan_args(args: &[String]) -> std::result::Result<Option<[Option<String>; 7]>, String> {
+    const OPTIONS: [&str; 6] = ["--disc", "--mode", "--floor", "--audio", "--duration", "--reserve"];
+    // the option an argument names: exact, or a unique abbreviation (`--fl`, `--flo=6M`)
+    let option_of = |a: &str| -> std::result::Result<Option<(usize, Option<String>)>, String> {
+        if !a.starts_with('-') || a.len() == 1 {
+            return Ok(None);
+        }
+        let (name, inline) = match a.split_once('=') {
+            Some((n, v)) => (n, Some(v.to_string())),
+            None => (a, None),
+        };
+        if let Some(k) = OPTIONS.iter().position(|o| *o == name) {
+            return Ok(Some((k, inline)));
+        }
+        if name.starts_with("--") {
+            let hits: Vec<usize> = (0..OPTIONS.len()).filter(|k| OPTIONS[*k].starts_with(name)).collect();
+            if hits.len() > 1 {
+                return Err(format!("ambiguous option: {name}"));
+            }
+            if let Some(k) = hits.first() {
+                return Ok(Some((*k, inline)));
+            }
+        }
+        Ok(None)
+    };
+    let is_option_like = |a: &str| a.starts_with('-') && a.len() > 1 && !negative_number(a) && !a.contains(' ');
+    let mut values: [Option<String>; 7] = Default::default();
+    let mut positional: Vec<String> = Vec::new();
+    let mut extras: Vec<String> = Vec::new();
+    let mut only_positional = false;
+    let mut k = 0;
+    while k < args.len() {
+        let a = &args[k];
+        k += 1;
+        if only_positional {
+            positional.push(a.clone());
+            continue;
+        }
+        if a == "--" {
+            only_positional = true;
+            continue;
+        }
+        if a == "-h" || a == "--help" || (a.len() > 2 && "--help".starts_with(a.as_str())) {
+            return Ok(None);
+        }
+        match option_of(a)? {
+            Some((o, inline)) => {
+                let value = match inline {
+                    Some(v) => v,
+                    None => match args.get(k) {
+                        Some(v) if !(is_option_like(v) || v == "--") => {
+                            k += 1;
+                            v.clone()
+                        }
+                        _ => return Err(format!("argument {}: expected one argument", OPTIONS[o])),
+                    },
+                };
+                values[o + 1] = Some(value);
+            }
+            None if is_option_like(a) => extras.push(a.clone()),
+            None => positional.push(a.clone()),
+        }
+    }
+    if positional.is_empty() {
+        return Err("the following arguments are required: chapters".into());
+    }
+    extras.extend(positional.drain(1..));
+    if !extras.is_empty() {
+        return Err(format!("unrecognized arguments: {}", extras.join(" ")));
+    }
+    for (o, choices) in [(1, ["bd25", "bd50"]), (2, ["titles", "chapters"])] {
+        if let Some(v) = &values[o] {
+            if !choices.contains(&v.as_str()) {
+                return Err(format!("argument {}: invalid choice: {}", OPTIONS[o - 1], repr_str(v)));
+            }
+        }
+    }
+    if let Some(v) = &values[6] {
+        if bdmvkit::py::parse_float(v).is_none() {
+            return Err(format!("argument --reserve: invalid float value: {}", repr_str(v)));
+        }
+    }
+    values[0] = Some(positional.remove(0));
+    Ok(Some(values))
+}
+
+/// The Python command's `plan`: the plan as JSON on stdout, its warnings on
+/// stderr, exit status 1 when a title is below its floor or the disc is full.
+fn plan_main(args: &[String]) -> ExitCode {
+    let values = match plan_args(args) {
+        Ok(Some(v)) => v,
+        Ok(None) => {
+            println!("usage: {PROG} {PLAN_USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        // (the parser of the whole command reports what the plan parser leaves)
+        Err(msg) if msg.starts_with("unrecognized") => return usage_error(USAGE, &msg),
+        Err(msg) => return usage_error(PLAN_USAGE, &msg),
+    };
+    let [chapters, disc, mode, floor, audio, duration, reserve] = values;
+    let run = || -> Result<Json> {
+        let duration = match duration.filter(|d| !d.is_empty()) {
+            Some(d) => Some(plan::seconds(&Json::Str(d))?),
+            None => None,
+        };
+        let sessions = plan::read_chapters(chapters.as_deref().unwrap(), duration)?;
+        plan::plan_disc(&sessions, disc.as_deref().unwrap_or("bd50"), mode.as_deref().unwrap_or("titles"),
+                        floor.map(Json::Str).as_ref(), &Json::Str(audio.unwrap_or("192k".into())),
+                        reserve.map_or(0.03, |r| bdmvkit::py::parse_float(&r).unwrap()))
+    };
+    match run() {
+        Ok(plan) => {
+            println!("{}", json::dumps_unicode(&plan));
+            if let Some(Json::Arr(ws)) = plan.get("warnings") {
+                for w in ws {
+                    eprintln!("{PROG}: note: {}", json::py_str(w));
+                }
+            }
+            let ok = plan.get("all_above_floor") == Some(&Json::Bool(true)) && plan.get("fits") == Some(&Json::Bool(true));
+            ExitCode::from(if ok { 0 } else { 1 })
+        }
+        // ValueError and its kinds are caught as BdmvError is
+        Err(Error::Uncaught(kind, msg)) if matches!(kind, "ValueError" | "UnicodeDecodeError") => {
+            eprintln!("{PROG}: {msg}");
+            ExitCode::from(1)
+        }
+        Err(Error::Uncaught(kind, msg)) => {
+            eprintln!(
+                "Traceback (most recent call last):\n  (the Rust implementation stands in for Python's traceback)\n{kind}: {msg}"
+            );
+            ExitCode::from(1)
+        }
+        Err(e) => {
+            eprintln!("{PROG}: {e}");
+            ExitCode::from(1)
+        }
+    }
 }
 
 /// int(text) as argparse's type=int reads it (decimal, with a sign,
@@ -437,23 +599,7 @@ fn read_program(spec: &Json) -> Result<Program> {
 
 fn read_json(path: &str) -> Result<Json> {
     let data = read_file(path)?;
-    let text = match std::str::from_utf8(&data) {
-        Ok(text) => text,
-        Err(e) => {
-            let at = e.valid_up_to();
-            let reason = match e.error_len() {
-                None if data.len() - at > 1 => {
-                    return uncaught("UnicodeDecodeError", format!(
-                        "'utf-8' codec can't decode bytes in position {at}-{}: unexpected end of data", data.len() - 1));
-                }
-                None => "unexpected end of data",
-                Some(_) if matches!(data[at], 0x80..=0xC1 | 0xF5..=0xFF) => "invalid start byte",
-                Some(_) => "invalid continuation byte",
-            };
-            return uncaught("UnicodeDecodeError",
-                            format!("'utf-8' codec can't decode byte {:#04x} in position {at}: {reason}", data[at]));
-        }
-    };
+    let text = bdmvkit::py::decode_utf8(&data)?;
     if text.starts_with('\u{feff}') {
         return uncaught("json.decoder.JSONDecodeError",
                         "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)");
