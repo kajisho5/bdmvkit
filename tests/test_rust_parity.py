@@ -14,7 +14,9 @@ stream_pids, the program map table; set_stream_types, its streams retyped
 in place, a piece at a time, with the section CRC made again) and the
 navigation of a disc (bdmvkit.nav.write_program, with bdmvkit.program,
 clip, playlist, hdmv, uops and formats: clip information, playlists,
-index.bdmv and MovieObject.bdmv, from a program given as JSON).
+index.bdmv and MovieObject.bdmv, from a program given as JSON), PGS
+subtitles (bdmvkit.pgs: a track from cues, and a track read back) and the
+IG streams of menus (bdmvkit.igs.ig_stream).
 
 The inputs: clips made byte by byte (key frames, pictures out of order,
 PES packets without a time, adaptation fields, program map tables over
@@ -25,11 +27,13 @@ that runs past its packet), and, where ffmpeg with libx264 is installed,
 clips encoded by bdmvkit itself (1080p and 1080i, AC-3, LPCM and DTS, 32
 sound tracks, subtitles, a menu's and a pop-up menu's buttons); programs
 over those clips (titles, chapters, playlists, menus, pop-up menus,
-transitions) and the refusals of their checks.
+transitions) and the refusals of their checks; subtitle cues and menus'
+buttons (RGBA frames drawn here, and by ffmpeg), tracks broken at every
+kind of segment, and a track ffmpeg read back out of a clip.
 
 Where Python stops with a traceback (an exception the driver does not
 catch), the Rust command prints a stand-in; there only the traceback's last
-line is compared (Python 3.11's words for a struct range error read as
+line is compared (Python 3.11's words for a struct range error taken for
 the newer ones, OLDER_WORDS). Help text and argparse's own errors differ between Python
 versions: there only the exit status is compared. The synthetic cases need
 cargo alone; the ffmpeg cases are skipped without ffmpeg (CI on Ubuntu
@@ -38,6 +42,7 @@ installs it and fails on any skip).
 
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -72,9 +77,18 @@ def setUpModule():
 
 
 # Python 3.11 words some struct range errors differently from 3.12 and later,
-# whose words the Rust stand-in prints: the older line is read as the newer.
+# whose words the Rust stand-in prints: "argument out of range" for a
+# negative number in any unsigned format, "ubyte format" for 'B'.
 OLDER_WORDS = {b"struct.error: argument out of range":
-               b"struct.error: 'I' format requires 0 <= number <= 4294967295"}
+               re.compile(rb"struct\.error: '[BHI]' format requires 0 <= number <= \d+"),
+               b"struct.error: ubyte format requires 0 <= number <= 255":
+               re.compile(rb"struct\.error: 'B' format requires 0 <= number <= 255")}
+
+
+def same_exception(rust, python):
+    """The last line of a traceback, Rust's stand-in against Python's."""
+    older = OLDER_WORDS.get(python)
+    return rust == python or (older is not None and older.fullmatch(rust) is not None)
 
 
 class Case:
@@ -122,8 +136,8 @@ class Parity(unittest.TestCase):
         self.assertEqual(rs.stdout, py.stdout, f"{name}: standard output")
         if py.stderr.startswith(b"Traceback (most recent call last):"):
             self.assertTrue(rs.stderr.startswith(b"Traceback (most recent call last):"), f"{name}: {rs.stderr!r}")
-            last = py.stderr.splitlines()[-1]
-            self.assertEqual(rs.stderr.splitlines()[-1], OLDER_WORDS.get(last, last), f"{name}: the exception")
+            last = (rs.stderr.splitlines()[-1], py.stderr.splitlines()[-1])
+            self.assertTrue(same_exception(*last), f"{name}: the exception: {last[0]!r} != {last[1]!r}")
         else:
             self.assertEqual(rs.stderr, py.stderr, f"{name}: standard error")
         self.assertEqual(sorted(rs_files), sorted(py_files), f"{name}: the files")
@@ -576,6 +590,249 @@ class TestSynthetic(Parity):
         self.assertGreater(n, 200)
 
 
+# -- subtitles (PGS) and menus' buttons (IG) -------------------------------------------------
+
+def text_frame(W, H, boxes):
+    """A W x H RGBA frame as a subtitle renderer draws one: each box (x, y,
+    w, h) a white fill with a black outline fading out over 3 pixels."""
+    f = bytearray(W * H * 4)
+    for x, y, w, h in boxes:
+        for ring, (lum, alpha) in enumerate(((0, 60), (0, 140), (0, 255), (40, 255), (255, 255))):
+            x0, y0, x1, y1 = x + ring, y + ring, x + w - ring, y + h - ring
+            if x1 <= x0 or y1 <= y0:
+                break
+            px = bytes([lum, lum, lum, alpha])
+            for yy in range(y0, y1):
+                f[4 * (yy * W + x0):4 * (yy * W + x1)] = px * (x1 - x0)
+    return bytes(f)
+
+
+def gradient(w, h, alpha=255, seed=0):
+    """Many colours (more than 255: igs.quantize keeps fewer bits)."""
+    return bytes(v for yy in range(h) for xx in range(w)
+                 for v in ((xx * 7 + seed) % 256, (yy * 13) % 256, (xx * yy + seed) % 256,
+                           alpha if (xx + yy) % 9 else 0))
+
+
+def solid(w, h, rgba):
+    return bytes(rgba) * (w * h)
+
+
+def graphics_fixtures(fx):
+    import random
+    from bdmvkit import pgs
+    rnd = random.Random(5)
+    files = {
+        "hd.rgba": text_frame(1920, 1080, [(700, 900, 400, 60), (600, 980, 600, 60)]),
+        "small.rgba": text_frame(320, 180, [(40, 120, 200, 30)]),
+        "corner.rgba": text_frame(320, 180, [(0, 0, 10, 10), (300, 160, 20, 20)]),
+        "empty.rgba": bytes(320 * 180 * 4),
+        "faint.rgba": bytes([255, 255, 255, 15]) * (320 * 180),
+        "odd.rgba": text_frame(320, 180, [(40, 120, 200, 30)])[:-6],
+        "noise.idx": bytes(rnd.randrange(1, 256) for _ in range(300 * 300)),
+        "runs.idx": bytes([0] * 20000 + [3] * 20000 + [0] * 50 + [7] * 2 + [9] * 70) * 2,
+        "pic.idx": bytes((xx // 8 + yy // 8) % 4 for yy in range(40) for xx in range(64)),
+        "grad.rgba": gradient(120, 60),
+        "grad2.rgba": gradient(120, 60, 200, 99),
+        "red.rgba": solid(120, 60, (200, 40, 40, 255)),
+        "white.rgba": solid(120, 60, (255, 255, 255, 255)),
+        "half.rgba": solid(120, 60, (255, 255, 255, 128)),
+        "clear.rgba": bytes(120 * 60 * 4),
+        "box.rgba": solid(100, 40, (40, 200, 40, 255)),
+        "tiny.rgba": solid(4, 2, (1, 2, 3, 4)),
+        "zero.rgba": b"",
+    }
+    for name, data in files.items():
+        (fx / name).write_bytes(data)
+    W, H = 320, 180
+    pal = pgs.palette("#FFFF00", "#000080")
+    small = pgs.indexed(files["small.rgba"], W, H)
+    noise = (files["noise.idx"], 300, 300, 10, 10)
+    sups = {
+        "one.sup": pgs.write_sup(str(fx / "one.sup"), [(1.0, 2.0, small, pal)], (W, H)),
+        "forced.sup": pgs.write_sup(str(fx / "forced.sup"), [(1.0, 2.0, small, pal), (3, 4, small, pal)], (W, H),
+                                    forced=True),
+        "noise.sup": pgs.write_sup(str(fx / "noise.sup"), [(0.5, 9.5, noise, pgs.picture_palette(
+            [(k, 255 - k, k // 2, 255) for k in range(255)]))], (1920, 1080)),
+    }
+    data = (fx / "one.sup").read_bytes()
+    broken = {
+        "cut5.sup": data[:5], "cut13.sup": data[:13], "cutpcs.sup": data[:20], "half.sup": data[:len(data) // 2],
+        "cutlast.sup": data[:-1], "magic.sup": b"PX" + data[2:], "endfirst.sup": pgs._segment(pgs.END, 0, b"") + data,
+        "nostart.sup": pgs._segment(pgs.PCS, 0, bytes(10) + b"\x01" + bytes(8)) + pgs._segment(
+            pgs.ODS, 0, bytes([0, 0, 0, 0x40]) + b"\x00\x00\x0b\x00\x02\x00\x01\x05\x05\x00\x00")
+        + pgs._segment(pgs.END, 0, b""),
+        "short.sup": pgs._segment(pgs.PCS, 0, bytes(10) + b"\x01" + bytes(8)) + pgs._segment(
+            pgs.ODS, 0, bytes([0, 0, 0, 0xC0]) + b"\x00\x00\x0b\x00\x03\x00\x01\x05\x05\x00\x00")
+        + pgs._segment(pgs.END, 0, b""),
+        "runcut.sup": pgs._segment(pgs.PCS, 0, bytes(10) + b"\x01" + bytes(8)) + pgs._segment(
+            pgs.ODS, 0, bytes([0, 0, 0, 0xC0]) + b"\x00\x00\x08\x00\x40\x00\x01\x00\x40")
+        + pgs._segment(pgs.END, 0, b""),
+        "pds.sup": pgs._segment(pgs.PDS, 0, b"\x00\x00" + bytes([1, 2, 3, 4, 5, 2, 9, 9, 9, 9, 1, 7, 7]))
+        + pgs._segment(pgs.PCS, 7, bytes(10) + b"\x00") + pgs._segment(pgs.END, 7, b""),
+        "pcsshort.sup": pgs._segment(pgs.PCS, 0, bytes(10) + b"\x02" + bytes(8)),
+        "other.sup": pgs._segment(0x30, 0, b"xyz") + data,
+        "empty.sup": b"",
+    }
+    from bdmvkit import igs
+    broken["ig.sup"] = igs.ig_stream([igs.Button("a", 0, 0, 120, 60, files["red.rgba"])], 1)
+    for name, b in broken.items():
+        (fx / name).write_bytes(b)
+    return sorted(sups) + sorted(broken)
+
+
+def spec(**kw):
+    return json.dumps(kw).encode()
+
+
+def S(start, end, rgba="small.rgba", **kw):
+    return {"start": start, "end": end, "rgba": rgba, **kw}
+
+
+def P(start, end, picture="pic.idx", w=64, h=40, x=5, y=6, colours=((255, 0, 0, 255), (0, 255, 0, 128),
+                                                                    (0, 0, 255, 64)), **kw):
+    return {"start": start, "end": end, "picture": picture, "w": w, "h": h, "x": x, "y": y,
+            "colours": [list(c) for c in colours], **kw}
+
+
+def Btn(bid, x, y, w=120, h=60, selected="red.rgba", **kw):
+    return {"id": bid, "x": x, "y": y, "w": w, "h": h, "selected": selected, **kw}
+
+
+JUMP = "21810000" "00000001" "00000000"      # a 12-byte command, as hex
+
+
+def graphics_cases(fx, sup_names):
+    files = {name: fx / name for name in ("hd.rgba", "small.rgba", "corner.rgba", "empty.rgba", "faint.rgba",
+                                          "odd.rgba", "noise.idx", "runs.idx", "pic.idx", "grad.rgba",
+                                          "grad2.rgba", "red.rgba", "white.rgba", "half.rgba", "clear.rgba",
+                                          "box.rgba", "tiny.rgba", "zero.rgba")}
+
+    def sup(name, size=(320, 180), *cues, **kw):
+        sz = {} if size is None else {"size": list(size)}
+        return f"sup, {name}", Case(["sup", "spec.json", "out.sup"],
+                                    {**files, "spec.json": spec(cues=list(cues), **sz, **kw)})
+
+    yield sup("one text cue", None, S(1.0, 2.5, "hd.rgba"))
+    yield sup("one text cue, coloured", None, S(1.0, 2.5, "hd.rgba", fill="#FFFF00", outline="#000080"))
+    yield sup("cues close together", (320, 180), S(1.0, 3.0), S(3.1, 4.0, fill="#00FFFF"), S(3.95, 4.2),
+              S(4.3, 6), S(6, 7))
+    yield sup("cues at whole seconds", (320, 180), S(1, 2), S(2, 3), S(5, 6))
+    yield sup("a cue left with no time", (320, 180), S(1.0, 1.1), S(1.2, 2.0), S(1.25, 2.0))
+    yield sup("a gap rounded to six places", (320, 180), S(0.0, 5.0), S(1.2078125, 2.0), S(2.2, 3.0))
+    yield sup("a cue that ends before it starts", (320, 180), S(3.0, 2.0), S(4.0, 5.0))
+    yield sup("forced", (320, 180), S(1.0, 2.0), S(3.0, 4.0), forced=True)
+    yield sup("an empty frame", (320, 180), S(1.0, 2.0, "empty.rgba"), S(3.0, 4.0))
+    yield sup("a frame too faint to show", (320, 180), S(1.0, 2.0, "faint.rgba"))
+    yield sup("text in the corners", (320, 180), S(1.0, 2.0, "corner.rgba"))
+    yield sup("a frame of the wrong length", (320, 180), S(1.0, 2.0, "odd.rgba"))
+    yield sup("a frame read as narrower", (300, 180), S(1.0, 2.0))
+    yield sup("a frame read as wider", (400, 180), S(1.0, 2.0))
+    yield sup("a frame read as zero wide", (0, 180), S(1.0, 2.0))
+    yield sup("a frame read as negative wide", (-320, 180), S(1.0, 2.0))
+    yield sup("no cues", (320, 180))
+    yield sup("a picture cue", (320, 180), P(1.0, 2.0))
+    yield sup("a picture cue without a picture", (320, 180), P(1.0, 2.0, None), S(3.0, 4.0))
+    yield sup("a picture of noise, in pieces", None, P(0.5, 9.5, "noise.idx", 300, 300, 10, 10,
+                                                      [(k, 255 - k, k // 2, 255) for k in range(255)]))
+    yield sup("a picture of long runs", (65535, 10), P(0.5, 1.5, "runs.idx", 40122, 2, 0, 0))
+    yield sup("a picture shorter than it says", (320, 180), P(1.0, 2.0, "pic.idx", 64, 60))
+    yield sup("a picture longer than it says", (320, 180), P(1.0, 2.0, "pic.idx", 30, 10))
+    yield sup("a picture of negative size", (320, 180), P(1.0, 2.0, "pic.idx", -64, 40))
+    yield sup("a picture at x 70000", (320, 180), P(1.0, 2.0, x=70000))
+    yield sup("a picture of 300 colours", (320, 180), P(1.0, 2.0, colours=[(k % 256, 0, 0, 255) for k in range(300)]))
+    yield sup("a colour of 300", (320, 180), P(1.0, 2.0, colours=[(300, 0, 0, 255)]))
+    yield sup("an opacity of 300", (320, 180), P(1.0, 2.0, colours=[(0, 0, 0, 300)]))
+    yield sup("a colour of three values", (320, 180), P(1.0, 2.0, colours=[(0, 0, 0)]))
+    yield sup("a colour of two values", (320, 180), P(1.0, 2.0, colours=[(0, 0)]))
+    yield sup("a negative start", (320, 180), S(-1.0, 2.0))
+    yield sup("a frame 70000 wide", (70000, 2), S(1.0, 2.0, "tiny.rgba"))
+    for fill in ("#FFF", "#GG0000", "red", "##ff00ff", "+f+f+f", "-1-1-1", "0x1 2 3", " f_f00"):
+        yield sup(f"the fill {fill}", (320, 180), S(1.0, 2.0, fill=fill))
+    yield sup("the outline #12", (320, 180), S(1.0, 2.0, outline="#12"))
+    yield "sup, no cues key", Case(["sup", "spec.json", "out.sup"], {"spec.json": spec(size=[1, 1])})
+    yield "sup, a cue without its end", Case(["sup", "spec.json", "out.sup"], {"spec.json": spec(cues=[{"start": 1}])})
+    yield "sup, a picture cue without its w", Case(["sup", "spec.json", "out.sup"], {
+        **files, "spec.json": spec(cues=[{"start": 1, "end": 2, "picture": "pic.idx"}])})
+    yield "sup, a size of one value", Case(["sup", "spec.json", "out.sup"], {"spec.json": spec(size=[5], cues=[])})
+    yield "sup, a missing frame", Case(["sup", "spec.json", "out.sup"], {"spec.json": spec(cues=[S(1, 2, "no.rgba")])})
+    yield "sup, into a missing folder", Case(["sup", "spec.json", "no/out.sup"], {**files, "spec.json": spec(
+        cues=[S(1, 2)])})
+    yield "sup, a missing spec", Case(["sup", "spec.json", "out.sup"])
+    yield "sup, a spec not in UTF-8", Case(["sup", "spec.json", "out.sup"], {"spec.json": b'{"cues": "\xe9"}'})
+    yield "sup, a spec cut in a character", Case(["sup", "spec.json", "out.sup"], {"spec.json": b'{"cues": "\xe3\x81'})
+    yield "sup, a spec with a BOM", Case(["sup", "spec.json", "out.sup"], {"spec.json": b'\xef\xbb\xbf{"cues": []}'})
+    yield "sup, a spec that is not JSON", Case(["sup", "spec.json", "out.sup"], {"spec.json": b'{"cues": [1 2]}'})
+    for argv in (["sup"], ["sup", "a"], ["sup", "a", "b", "c"], ["sup", "-x", "a", "b"], ["readsup"],
+                 ["readsup", "a", "b"], ["ig", "a"], ["ig", "--move", "a", "b"]):
+        yield f"command line {' '.join(argv)}", Case(argv, status_only=True)
+
+    for name in sup_names:
+        yield f"readsup {name}", Case(["readsup", "x.sup"], {"x.sup": fx / name})
+    yield "readsup, a missing file", Case(["readsup", "x.sup"])
+    yield "readsup, a folder", Case(["readsup", "d"], {"d/x": b""})
+
+    def ig(name, buttons, **kw):
+        kw.setdefault("frame_rate", 1)
+        return f"ig, {name}", Case(["ig", "spec.json", "out.sup"], {**files, "spec.json": spec(buttons=buttons, **kw)})
+
+    two = [Btn("a", 100, 100), Btn("b", 100, 300, selected="white.rgba", activated="red.rgba")]
+    grid = [Btn(f"b{r}{c}", 100 + 200 * c, 100 + 100 * r, 100, 40, "box.rgba", commands=[JUMP] * (r + c))
+            for r in range(3) for c in range(4)]
+    yield ig("two buttons", two)
+    yield ig("two buttons, a default", two, default="b")
+    yield ig("two buttons, a pop-up", two, popup=True)
+    yield ig("two buttons, the player's selection", two, default="b", follow_selection=True)
+    yield ig("two buttons, numbered from 100", two, button_offset=100)
+    yield ig("a grid, arrows found", grid)
+    yield ig("a grid, some arrows given", [{**b, "nav": {"up": "b23", "left": "b00"}} if b["id"] == "b11" else b
+                                           for b in grid])
+    yield ig("a grid, 720p", grid, size=[1280, 720], frame_rate=6)
+    yield ig("normal pictures", [Btn("a", 0, 0, normal="half.rgba", activated="white.rgba"), Btn("b", 200, 0)])
+    yield ig("pictures of many colours", [Btn("a", 0, 0, selected="grad.rgba", normal="grad2.rgba"),
+                                          Btn("b", 200, 0, selected="grad2.rgba", activated="grad.rgba")])
+    yield ig("a clear picture", [Btn("a", 0, 0, selected="clear.rgba")])
+    yield ig("an auto button", [Btn("a", 0, 0, auto=True, commands=[JUMP, JUMP])])
+    yield ig("buttons in a line", [Btn(c, 130 * k, 500) for k, c in enumerate("abcde")])
+    yield ig("buttons on top of each other", [Btn("a", 100, 100), Btn("b", 100, 100), Btn("c", 150, 120)])
+    yield ig("a button of zero size", [Btn("a", 0, 0, 0, 0, "zero.rgba"), Btn("b", 10, 10, 0, 5, "zero.rgba")])
+    yield ig("no buttons", [])
+    yield ig("a repeated id", [Btn("a", 0, 0), Btn("a", 200, 0)])
+    yield ig("a button outside the frame", [Btn("a", 1850, 0)])
+    yield ig("a button at x -1", [Btn("a", -1, 0)])
+    yield ig("a picture of the wrong size", [Btn("a", 0, 0, 100, 60)])
+    yield ig("an activated picture of the wrong size", [Btn("a", 0, 0, activated="box.rgba")])
+    yield ig("a normal picture of the wrong size", [Btn("a", 0, 0, normal="box.rgba")])
+    yield ig("an arrow to nowhere", [Btn("a", 0, 0, nav={"up": "z"})])
+    yield ig("an arrow that is not one", [Btn("a", 0, 0, nav={"north": "a"})])
+    yield ig("an unknown default", two, default="z")
+    yield ig("numbers past 9999", two, button_offset=9998)
+    yield ig("a negative button offset", two, button_offset=-5)
+    yield ig("a command of 11 bytes", [Btn("a", 0, 0, commands=[JUMP[:-2]])])
+    yield ig("a command that is not hex", [Btn("a", 0, 0, commands=["zz"])])
+    yield ig("too many commands", [Btn("a", 0, 0, commands=[JUMP] * 6000)])
+    yield ig("300 buttons", [Btn(f"b{k}", (k % 30) * 60, (k // 30) * 100, 4, 2, "tiny.rgba") for k in range(300)],
+             size=[1920, 1080])
+    yield ig("a frame rate of 16", two, frame_rate=16)
+    yield ig("a frame 70000 wide", [Btn("a", 0, 0)], size=[70000, 1080])
+    yield ig("a button at x 66000", [Btn("a", 66000, 0, 4, 2, "tiny.rgba")], size=[70000, 1080])
+    yield ig("a missing picture", [Btn("a", 0, 0, selected="no.rgba")])
+    yield "ig, no frame rate", Case(["ig", "spec.json", "out.sup"], {**files, "spec.json": spec(buttons=two)})
+    yield "ig, a button without its x", Case(["ig", "spec.json", "out.sup"], {"spec.json": spec(
+        buttons=[{"id": "a"}], frame_rate=1)})
+    yield "ig, into a missing folder", Case(["ig", "spec.json", "no/out.sup"], {**files, "spec.json": spec(
+        buttons=two, frame_rate=1)})
+
+
+@unittest.skipUnless(CARGO, "needs cargo (the Rust toolchain)")
+class TestGraphics(Parity):
+    def test_cases(self):
+        with tempfile.TemporaryDirectory(prefix="bdmvkit-parity-gfx-") as tmp:
+            fx = Path(tmp)
+            n = self.run_cases(graphics_cases(fx, graphics_fixtures(fx)))
+        self.assertGreater(n, 100)
+
+
 # -- clips encoded by bdmvkit (ffmpeg with libx264) -----------------------------------------
 
 def x264():
@@ -639,6 +896,13 @@ def ffmpeg_fixtures(fx):
     with open(menu_sup, "wb") as f:
         f.write(igs.ig_stream(buttons, 1, popup=True))
     add_ig_stream(str(fx / "p24.m2ts"), menu_sup, str(fx / "popup.m2ts"))
+    # the subtitle track as ffmpeg reads it back out of the clip, and pictures
+    # ffmpeg draws (testsrc2, its alpha from its red) for cues and buttons
+    ffmpeg("-i", str(fx / "subs.m2ts"), "-map", "0:s:1", "-c", "copy", str(fx / "ffsubs.sup"))
+    alpha = "format=rgba,geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='if(lt(Y,{0}),0,r(X,Y))'"
+    for name, size, t, top in (("ffhd", "1920x1080", 1, 800), ("ffbtn", "200x80", 2, 0), ("ffbtn2", "200x80", 7, 0)):
+        ffmpeg("-f", "lavfi", "-i", f"testsrc2=s={size}:d=10", "-ss", str(t), "-frames:v", "1",
+               "-vf", alpha.format(top), "-pix_fmt", "rgba", "-f", "rawvideo", str(fx / f"{name}.rgba"))
     for name in ("sound.dts", "sub.sup", "menu.sup", "bg.png"):
         os.remove(fx / name)
     return sorted(p.name for p in fx.glob("*.m2ts"))
@@ -674,6 +938,15 @@ def ffmpeg_cases(fx, names):
          T("4", "l.m2ts", audio=[{"coding": LPCM, "rate": 48000}]), T("5", "r.m2ts", audio=[ac3]),
          T("6", "i.m2ts", fps=[25, 1], audio=[ac3], chapters=[0, 1.2])],
         first_play="playall")
+    yield "readsup, the track ffmpeg read out of a clip", Case(["readsup", "x.sup"], {"x.sup": fx / "ffsubs.sup"})
+    pics = {name: fx / name for name in ("ffhd.rgba", "ffbtn.rgba", "ffbtn2.rgba")}
+    yield "sup, frames ffmpeg drew", Case(["sup", "spec.json", "out.sup"], {**pics, "spec.json": spec(
+        cues=[S(1.0, 2.0, "ffhd.rgba"), S(2.1, 3.0, "ffhd.rgba", fill="#FFFF00"), S(2.9, 4.0, "ffhd.rgba")],
+        forced=True)})
+    yield "ig, buttons ffmpeg drew", Case(["ig", "spec.json", "out.sup"], {**pics, "spec.json": spec(
+        buttons=[Btn("a", 100, 100, 200, 80, "ffbtn.rgba", activated="ffbtn2.rgba", commands=[JUMP]),
+                 Btn("b", 400, 100, 200, 80, "ffbtn2.rgba", normal="ffbtn.rgba"),
+                 Btn("c", 100, 300, 200, 80, "ffbtn2.rgba", nav={"left": "b"})], frame_rate=1, default="c")})
 
 
 @unittest.skipUnless(CARGO and ENCODE_OK, "needs cargo and ffmpeg with libx264")

@@ -251,3 +251,129 @@ pub fn parse_int(text: &str) -> Option<i64> {
     let v: i64 = clean.parse().ok()?;
     Some(if neg { -v } else { v })
 }
+
+/// The bounds of seq[start:stop] (step 1) in a sequence of `len` items:
+/// negative bounds count from the end, and both are clamped.
+pub fn slice(len: usize, start: i64, stop: i64) -> (usize, usize) {
+    let n = len as i64;
+    let fix = |v: i64| -> i64 {
+        if v < 0 { (v + n).max(0) } else { v.min(n) }
+    };
+    let (a, b) = (fix(start), fix(stop));
+    (a as usize, b.max(a) as usize)
+}
+
+/// round(x, 6) of a float: x's exact value rounded to six decimals (halves
+/// to even), read back as the nearest float, as CPython does it.
+pub fn round6(x: f64) -> f64 {
+    if !x.is_finite() || x == 0.0 {
+        return x;
+    }
+    let bits = x.abs().to_bits();
+    let (e, m) = ((bits >> 52) as i64, bits & ((1 << 52) - 1));
+    let (mant, exp) = if e == 0 { (m, -1074) } else { (m | 1 << 52, e - 1075) };
+    if exp >= 0 {
+        return x; // an integer already
+    }
+    let k = -exp;
+    let q = if k >= 127 {
+        0u128 // below 2^-53 * 10^6 / 2: rounds to 0
+    } else {
+        let p = mant as u128 * 1_000_000;
+        let (q, r) = (p >> k, p & ((1u128 << k) - 1));
+        let half = 1u128 << (k - 1);
+        if r > half || (r == half && q & 1 == 1) { q + 1 } else { q }
+    };
+    let v: f64 = format!("{q}e-6").parse().unwrap();
+    if x < 0.0 { -v } else { v }
+}
+
+/// int(text, 16): white space around, a sign, an optional 0x, underscores
+/// between digits; else the ValueError Python raises.
+pub fn int16(text: &str) -> Result<i64> {
+    let bad = || uncaught("ValueError", format!("invalid literal for int() with base 16: {}", repr_str(text)));
+    let t = text.trim_matches(|c: char| c.is_whitespace());
+    let (neg, mut digits) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    if digits.len() >= 2 && (digits.starts_with("0x") || digits.starts_with("0X")) {
+        digits = &digits[2..];
+        if let Some(rest) = digits.strip_prefix('_') {
+            digits = rest; // 0x_f is allowed
+        }
+    }
+    if digits.is_empty() || digits.starts_with('_') || digits.ends_with('_') || digits.contains("__") {
+        return bad();
+    }
+    let mut v: i64 = 0;
+    for c in digits.chars().filter(|c| *c != '_') {
+        match c.to_digit(16) {
+            Some(d) if c.is_ascii() => v = v.saturating_mul(16).saturating_add(d as i64),
+            _ => return bad(),
+        }
+    }
+    Ok(if neg { -v } else { v })
+}
+
+/// bytes.fromhex(text)
+pub fn fromhex(text: &str) -> Result<Vec<u8>> {
+    let chars: Vec<char> = text.chars().collect();
+    let bad = |at: usize| uncaught("ValueError", format!("non-hexadecimal number found in fromhex() arg at position {at}"));
+    let mut out = Vec::new();
+    let mut i = 0;
+    loop {
+        while i < chars.len() && matches!(chars[i], ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c') {
+            i += 1;
+        }
+        if i >= chars.len() {
+            return Ok(out);
+        }
+        let hi = match chars[i].to_digit(16) { Some(d) if chars[i].is_ascii() => d, _ => return bad(i) };
+        let lo = match chars.get(i + 1).and_then(|c| if c.is_ascii() { c.to_digit(16) } else { None }) {
+            Some(d) => d,
+            None => return bad(i + 1),
+        };
+        out.push((hi * 16 + lo) as u8);
+        i += 2;
+    }
+}
+
+/// zlib.crc32(data)
+pub fn zlib_crc32(data: &[u8]) -> u32 {
+    let mut table = [0u32; 256];
+    for (n, t) in table.iter_mut().enumerate() {
+        let mut c = n as u32;
+        for _ in 0..8 {
+            c = if c & 1 != 0 { 0xEDB8_8320 ^ (c >> 1) } else { c >> 1 };
+        }
+        *t = c;
+    }
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in data {
+        crc = table[((crc ^ b as u32) & 0xFF) as usize] ^ (crc >> 8);
+    }
+    crc ^ 0xFFFF_FFFF
+}
+
+#[cfg(test)]
+mod more_tests {
+    use super::*;
+
+    #[test]
+    fn helpers() {
+        assert_eq!(round6(0.0078125), 0.007812);
+        assert_eq!(round6(1.0000005), 1.000001);
+        assert_eq!(round6(2.8000000000000003), 2.8);
+        assert!(round6(-0.0000001).is_sign_negative());
+        assert_eq!(int16("+f").unwrap(), 15);
+        assert_eq!(int16("0xf").unwrap(), 15);
+        assert!(int16("0x").is_err());
+        assert_eq!(fromhex(" ab cd").unwrap(), vec![0xab, 0xcd]);
+        assert!(fromhex("abc").is_err());
+        assert_eq!(zlib_crc32(b"123456789"), 0xCBF4_3926);
+        assert_eq!(slice(10, -3, 100), (7, 10));
+        assert_eq!(slice(10, 5, 2), (5, 5));
+    }
+}

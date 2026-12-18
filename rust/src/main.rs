@@ -6,6 +6,9 @@
 //!   bdmvkit pids CLIP.m2ts
 //!   bdmvkit retype CLIP.m2ts PID TYPE [PID TYPE ...] [--chunk BYTES]
 //!   bdmvkit program SPEC.json OUT [--move]
+//!   bdmvkit sup SPEC.json OUT
+//!   bdmvkit readsup FILE.sup
+//!   bdmvkit ig SPEC.json OUT
 //!
 //! A BdmvError or an OSError is printed as `bdmvkit: ...` (exit status 1);
 //! an exception Python would not catch, as a traceback's last line. The
@@ -17,8 +20,10 @@ use std::process::ExitCode;
 use bdmvkit::errors::{open, os_error, uncaught, Error, Result};
 use bdmvkit::formats::Fps;
 use bdmvkit::json::{self, Json};
+use bdmvkit::igs;
 use bdmvkit::m2ts;
 use bdmvkit::nav;
+use bdmvkit::pgs;
 use bdmvkit::program::{Audio, Button, Menu, Playlist, PlaylistItem, Program, Subtitle, Title};
 use bdmvkit::py::{repr_str, Num};
 
@@ -31,6 +36,9 @@ const USAGES: &[(&str, &str)] = &[
     ("pids", "pids [-h] clip"),
     ("retype", "retype [-h] [--chunk CHUNK] clip pid_type [pid_type ...]"),
     ("program", "program [-h] [--move] spec out"),
+    ("sup", "sup [-h] spec out"),
+    ("readsup", "readsup [-h] sup"),
+    ("ig", "ig [-h] spec out"),
 ];
 
 fn usage_error(usage: &str, msg: &str) -> ExitCode {
@@ -96,6 +104,9 @@ enum Parsed {
     Pids { clip: String },
     Retype { clip: String, pairs: Vec<i64>, chunk: i64 },
     Program { spec: String, out: String, move_clips: bool },
+    Sup { spec: String, out: String },
+    ReadSup { sup: String },
+    Ig { spec: String, out: String },
 }
 
 /// The driver's command line, as its argparse parser reads it.
@@ -165,7 +176,16 @@ fn parse_args(args: &[String]) -> std::result::Result<Parsed, String> {
                 Ok(Parsed::Pids { clip })
             }
         }
-        "program" => {
+        "readsup" => {
+            if positional.is_empty() {
+                return Err("the following arguments are required: sup".into());
+            }
+            if positional.len() > 1 {
+                return Err(format!("unrecognized arguments: {}", positional[1..].join(" ")));
+            }
+            Ok(Parsed::ReadSup { sup: positional.remove(0) })
+        }
+        "program" | "sup" | "ig" => {
             if positional.len() < 2 {
                 let missing = if positional.is_empty() { "spec, out" } else { "out" };
                 return Err(format!("the following arguments are required: {missing}"));
@@ -173,8 +193,12 @@ fn parse_args(args: &[String]) -> std::result::Result<Parsed, String> {
             if positional.len() > 2 {
                 return Err(format!("unrecognized arguments: {}", positional[2..].join(" ")));
             }
-            let move_clips = values.iter().any(|(n, _)| n == "--move");
-            Ok(Parsed::Program { spec: positional[0].clone(), out: positional[1].clone(), move_clips })
+            let (spec, out) = (positional[0].clone(), positional[1].clone());
+            Ok(match command {
+                "sup" => Parsed::Sup { spec, out },
+                "ig" => Parsed::Ig { spec, out },
+                _ => Parsed::Program { spec, out, move_clips: values.iter().any(|(n, _)| n == "--move") },
+            })
         }
         _ => {
             if positional.len() < 2 {
@@ -411,11 +435,159 @@ fn read_program(spec: &Json) -> Result<Program> {
     })
 }
 
-fn write_program(spec_path: &str, out_dir: &str, move_clips: bool) -> Result<String> {
+fn read_json(path: &str) -> Result<Json> {
+    let data = read_file(path)?;
+    let text = match std::str::from_utf8(&data) {
+        Ok(text) => text,
+        Err(e) => {
+            let at = e.valid_up_to();
+            let reason = match e.error_len() {
+                None if data.len() - at > 1 => {
+                    return uncaught("UnicodeDecodeError", format!(
+                        "'utf-8' codec can't decode bytes in position {at}-{}: unexpected end of data", data.len() - 1));
+                }
+                None => "unexpected end of data",
+                Some(_) if matches!(data[at], 0x80..=0xC1 | 0xF5..=0xFF) => "invalid start byte",
+                Some(_) => "invalid continuation byte",
+            };
+            return uncaught("UnicodeDecodeError",
+                            format!("'utf-8' codec can't decode byte {:#04x} in position {at}: {reason}", data[at]));
+        }
+    };
+    if text.starts_with('\u{feff}') {
+        return uncaught("json.decoder.JSONDecodeError",
+                        "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)");
+    }
+    json::parse(text)
+}
+
+fn read_file(path: &str) -> Result<Vec<u8>> {
     use std::io::Read;
-    let mut text = String::new();
-    open(spec_path)?.read_to_string(&mut text).map_err(|e| os_error(&e, spec_path))?;
-    let spec = json::parse(&text)?;
+    let mut data = Vec::new();
+    open(path)?.read_to_end(&mut data).map_err(|e| os_error(&e, path))?;
+    Ok(data)
+}
+
+fn write_file(path: &str, data: &[u8]) -> Result<()> {
+    std::fs::write(path, data).map_err(|e| os_error(&e, path))
+}
+
+/// list[k] of a JSON list.
+fn item(v: &Json, k: usize, what: &str) -> Result<i64> {
+    match v {
+        Json::Arr(a) => match a.get(k) {
+            Some(x) => int(x, what),
+            None => uncaught("IndexError", "list index out of range"),
+        },
+        _ => type_error(what),
+    }
+}
+
+fn frame_size(spec: &Json) -> Result<(i64, i64)> {
+    match spec.get("size") {
+        None => Ok((1920, 1080)),
+        Some(v) => Ok((item(v, 0, "size")?, item(v, 1, "size")?)),
+    }
+}
+
+fn sup(spec_path: &str, out: &str) -> Result<String> {
+    let spec = read_json(spec_path)?;
+    let size = frame_size(&spec)?;
+    let Json::Arr(cues) = req(&spec, "cues")? else { return type_error("cues") };
+    let mut times = Vec::new();
+    for c in cues {
+        times.push((num(req(c, "start")?, "start")?, num(req(c, "end")?, "end")?));
+    }
+    let spans = pgs::timeline(&times);
+    let mut frames = Vec::new();
+    for c in cues {
+        if let Some(rgba) = c.get("rgba") {
+            let pic = pgs::indexed(&read_file(&string(rgba, "rgba")?)?, size.0)?;
+            let fill = match c.get("fill") { Some(v) => string(v, "fill")?, None => "#FFFFFF".into() };
+            let outline = match c.get("outline") { Some(v) => string(v, "outline")?, None => "#000000".into() };
+            frames.push((pic, pgs::palette(&fill, &outline)?));
+        } else {
+            let pic = match opt(c, "picture") {
+                None => None,
+                Some(p) => {
+                    let idx = read_file(&string(p, "picture")?)?;
+                    Some(pgs::Pic { idx, w: int(req(c, "w")?, "w")?, h: int(req(c, "h")?, "h")?,
+                                    x: int(req(c, "x")?, "x")?, y: int(req(c, "y")?, "y")? })
+                }
+            };
+            let mut colours = Vec::new();
+            for k in list(c, "colours")? {
+                let Json::Arr(vs) = k else { return type_error("colours") };
+                colours.push(vs.iter().map(|v| int(v, "colours")).collect::<Result<Vec<i64>>>()?);
+            }
+            frames.push((pic, pgs::picture_palette(&colours)?));
+        }
+    }
+    let mut pictures = Vec::new();
+    for (span, (pic, entries)) in spans.iter().zip(frames) {
+        if let Some((a, b)) = span {
+            pictures.push((*a, *b, pic, entries));
+        }
+    }
+    let data = pgs::sup(&pictures, size, flag(&spec, "forced", false))?;
+    write_file(out, &data)?;
+    let mut lines: Vec<String> =
+        spans.iter().map(|s| s.map_or("-".into(), |(a, b)| format!("{a} {b}"))).collect();
+    lines.push(format!("pictures {}", pictures.iter().filter(|p| p.2.is_some()).count()));
+    Ok(lines.join("\n"))
+}
+
+fn readsup(path: &str) -> Result<String> {
+    let data = read_file(path)?;
+    let flags = pgs::forced_flags(&data)?;
+    let mut out = vec![format!("forced {}", flags.iter().map(|f| if *f { "1" } else { "0" }).collect::<String>())];
+    for (pts, pics, pal) in pgs::decode(&data)? {
+        out.push(format!("{pts} objects {} palette {}", pics.len(), pal.len()));
+        for (x, y, w, h, px) in pics {
+            out.push(format!("  {x} {y} {w} {h} {:08x}", bdmvkit::py::zlib_crc32(&px)));
+        }
+        for (k, v) in pal {
+            out.push(format!("  {k}: {}", v.iter().map(|b| b.to_string()).collect::<Vec<_>>().join(" ")));
+        }
+    }
+    Ok(out.join("\n"))
+}
+
+fn ig(spec_path: &str, out: &str) -> Result<String> {
+    let spec = read_json(spec_path)?;
+    let Json::Arr(bs) = req(&spec, "buttons")? else { return type_error("buttons") };
+    let mut buttons = Vec::new();
+    for b in bs {
+        let id = string(req(b, "id")?, "id")?;
+        let (x, y) = (int(req(b, "x")?, "x")?, int(req(b, "y")?, "y")?);
+        let (w, h) = (int(req(b, "w")?, "w")?, int(req(b, "h")?, "h")?);
+        let selected = read_file(&string(req(b, "selected")?, "selected")?)?;
+        let activated = opt_str(b, "activated")?.map(|p| read_file(&p)).transpose()?;
+        let normal = opt_str(b, "normal")?.map(|p| read_file(&p)).transpose()?;
+        let commands = strings(b, "commands")?.iter().map(|c| bdmvkit::py::fromhex(c)).collect::<Result<Vec<_>>>()?;
+        let nav = match b.get("nav") {
+            None => Vec::new(),
+            Some(Json::Obj(kv)) => kv.iter().map(|(k, v)| Ok((k.clone(), string(v, "nav")?))).collect::<Result<Vec<_>>>()?,
+            Some(_) => return type_error("nav"),
+        };
+        buttons.push(igs::Button { id, x, y, w, h, selected, activated, normal, commands, nav,
+                                   auto: flag(b, "auto", false) });
+    }
+    let size = frame_size(&spec)?;
+    let frame_rate = int(req(&spec, "frame_rate")?, "frame_rate")?;
+    let default = opt_str(&spec, "default")?;
+    let options = igs::Options {
+        frame_rate, default: default.as_deref(), popup: flag(&spec, "popup", false),
+        button_offset: opt_int(&spec, "button_offset")?.unwrap_or(0),
+        follow_selection: flag(&spec, "follow_selection", false), size,
+    };
+    let data = igs::ig_stream(&buttons, &options)?;
+    write_file(out, &data)?;
+    Ok(format!("buttons {} bytes {}", buttons.len(), data.len()))
+}
+
+fn write_program(spec_path: &str, out_dir: &str, move_clips: bool) -> Result<String> {
+    let spec = read_json(spec_path)?;
     let written = nav::write_program(&read_program(&spec)?, out_dir, move_clips)?;
     let chapters: Vec<String> = written.chapters.iter().map(|c| c.to_string()).collect();
     Ok(format!("titles {}\nplaylists {}\nchapters {}", written.titles, written.playlists.join(" "),
@@ -441,6 +613,9 @@ fn main() -> ExitCode {
         Parsed::Pids { clip } => pids(&clip),
         Parsed::Retype { clip, pairs, chunk } => retype(&clip, &pairs, chunk),
         Parsed::Program { spec, out, move_clips } => write_program(&spec, &out, move_clips),
+        Parsed::Sup { spec, out } => sup(&spec, &out),
+        Parsed::ReadSup { sup } => readsup(&sup),
+        Parsed::Ig { spec, out } => ig(&spec, &out),
     };
     match result {
         Ok(text) => {

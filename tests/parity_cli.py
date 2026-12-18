@@ -14,7 +14,15 @@ This driver adds, for them:
   `m2ts.set_stream_types`, the clip changed in place;
 * `program SPEC.json OUT [--move]`: `nav.write_program` for the
   `program.Program` a JSON file describes (its clips copied, or moved,
-  into OUT/BDMV/STREAM); prints what it returns.
+  into OUT/BDMV/STREAM); prints what it returns;
+* `sup SPEC.json OUT`: a subtitle track as oncemore's build makes it
+  (pgs.timeline over the cues, pgs.indexed and pgs.palette for a text cue's
+  RGBA frame, pgs.picture_palette for a picture cue's own colours, then
+  pgs.write_sup); prints the timeline;
+* `readsup FILE.sup`: pgs.forced_flags and pgs.decode (which reads back
+  with pgs.unrle), as text, each object's pixels as their zlib CRC-32;
+* `ig SPEC.json OUT`: igs.ig_stream for buttons whose state pictures are
+  raw RGBA files (igs.quantize and igs.auto_nav within), written to OUT.
 
 The JSON of `program`: {"titles": [TITLE], "playlists": [{"id", "items":
 [{"title", "first", "last"}], "order", "end"}], "menus": [{"id", "clip",
@@ -28,6 +36,15 @@ The JSON of `program`: {"titles": [TITLE], "playlists": [{"id", "items":
 clips are required, every other key may be left out (the dataclasses'
 defaults).
 
+The JSON of `sup`: {"size": [W, H], "forced", "cues": [{"start", "end",
+"rgba": FILE, "fill", "outline"} or {"start", "end", "picture": FILE or
+null, "w", "h", "x", "y", "colours": [[r, g, b, a]]}]}: a cue with "rgba"
+is a text cue (a W x H RGBA frame), any other a picture cue (index bytes).
+The JSON of `ig`: {"buttons": [{"id", "x", "y", "w", "h", "selected":
+FILE, "activated": FILE, "normal": FILE, "commands": [24 hex digits],
+"nav": {direction: id}, "auto"}], "frame_rate", "default", "popup",
+"button_offset", "follow_selection", "size": [W, H]}.
+
 Any other command line goes to `python -m bdmvkit` (`contract`,
 `--version`). A BdmvError or an OSError is printed as `bdmvkit: ...` with
 exit status 1, as bdmvkit's own command prints them."""
@@ -35,13 +52,15 @@ exit status 1, as bdmvkit's own command prints them."""
 import argparse
 import json
 import sys
+import types
+import zlib
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bdmvkit import BdmvError, m2ts, nav, program  # noqa: E402
+from bdmvkit import BdmvError, igs, m2ts, nav, pgs, program  # noqa: E402
 
-COMMANDS = ("scan", "pids", "retype", "program")
+COMMANDS = ("scan", "pids", "retype", "program", "sup", "readsup", "ig")
 
 
 def scan(args):
@@ -100,6 +119,64 @@ def write_program(args):
                      "chapters " + " ".join(map(str, out["chapters"]))]))
 
 
+def _json(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _read(path):
+    if path is None:
+        return None
+    with open(path, "rb") as f:
+        return f.read()
+
+
+def sup(args):
+    spec = _json(args.spec)
+    size = spec.get("size", [1920, 1080])
+    W, H = size[0], size[1]
+    cues = [types.SimpleNamespace(start=c["start"], end=c["end"]) for c in spec["cues"]]
+    times = pgs.timeline(cues)
+    frames = []
+    for c in spec["cues"]:
+        if "rgba" in c:
+            frames.append((pgs.indexed(_read(c["rgba"]), W, H),
+                           pgs.palette(c.get("fill", "#FFFFFF"), c.get("outline", "#000000"))))
+        else:
+            idx = _read(c.get("picture"))
+            frames.append((None if idx is None else (idx, c["w"], c["h"], c["x"], c["y"]),
+                           pgs.picture_palette([tuple(k) for k in c.get("colours", [])])))
+    pictures = [(span[0], span[1], pic, entries) for span, (pic, entries) in zip(times, frames) if span is not None]
+    pgs.write_sup(args.out, pictures, (W, H), bool(spec.get("forced", False)))
+    print("\n".join(["-" if span is None else f"{span[0]} {span[1]}" for span in times]
+                    + [f"pictures {sum(p[2] is not None for p in pictures)}"]))
+
+
+def readsup(args):
+    data = _read(args.sup)
+    flags = pgs.forced_flags(data)
+    out = ["forced " + "".join("1" if f else "0" for f in flags)]
+    for pts, pics, pal in pgs.decode(data):
+        out.append(f"{pts} objects {len(pics)} palette {len(pal)}")
+        out += [f"  {x} {y} {w} {h} {zlib.crc32(px):08x}" for x, y, w, h, px in pics]
+        out += [f"  {k}: " + " ".join(map(str, v)) for k, v in pal.items()]
+    print("\n".join(out))
+
+
+def ig(args):
+    spec = _json(args.spec)
+    buttons = [igs.Button(b["id"], b["x"], b["y"], b["w"], b["h"], _read(b["selected"]), _read(b.get("activated")),
+                          _read(b.get("normal")), [bytes.fromhex(c) for c in b.get("commands", [])],
+                          dict(b.get("nav", {})), bool(b.get("auto", False))) for b in spec["buttons"]]
+    size = spec.get("size", [1920, 1080])
+    data = igs.ig_stream(buttons, spec["frame_rate"], default=spec.get("default"), popup=bool(spec.get("popup")),
+                         button_offset=spec.get("button_offset", 0),
+                         follow_selection=bool(spec.get("follow_selection")), size=(size[0], size[1]))
+    with open(args.out, "wb") as f:
+        f.write(data)
+    print(f"buttons {len(buttons)} bytes {len(data)}")
+
+
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else argv
     if not argv or argv[0] not in COMMANDS:
@@ -120,9 +197,16 @@ def main(argv=None):
     s.add_argument("spec")
     s.add_argument("out")
     s.add_argument("--move", action="store_true")
+    for name in ("sup", "ig"):
+        s = sub.add_parser(name)
+        s.add_argument("spec")
+        s.add_argument("out")
+    s = sub.add_parser("readsup")
+    s.add_argument("sup")
     args = p.parse_args(argv)
     try:
-        {"scan": scan, "pids": pids, "retype": retype, "program": write_program}[args.command](args)
+        {"scan": scan, "pids": pids, "retype": retype, "program": write_program, "sup": sup, "readsup": readsup,
+         "ig": ig}[args.command](args)
     except (BdmvError, OSError) as e:
         print(f"bdmvkit: {getattr(e, 'message', e)}", file=sys.stderr)
         return 1

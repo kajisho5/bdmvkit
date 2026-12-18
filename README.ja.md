@@ -179,11 +179,11 @@ python -m unittest discover -s tests -t .
 
 `rust/` には、bdmvkit の一部を Rust で書いたもう一つの実装があります（標準ライブラリだけで、ほかのクレートは使いません）。bdmvkit 自身の Python のソースから移したもので、oncemore の Rust 移行計画のフェーズ 3 にあたります。まだ一部だけです。入っている部分は全部そろっていてバイト単位で確かめてあり、それ以外は Python だけにあります。
 
-移したもの：クリップの読み戻し（`bdmvkit.m2ts`。クリップ情報とチャプターマークのもとになるキーフレームと映像の範囲を読む `scan_m2ts`、プログラムマップテーブルのストリームを読む `stream_pids`、ストリームの種類を少しずつ読みながらその場で書き換えてセクションの CRC を作り直す `set_stream_types`）と、プログラムからディスクのナビゲーションを書く部分（`bdmvkit.nav.write_program` と、それが使うもの：タイトル、プレイリスト、メニューとその検査の `bdmvkit.program`、EP マップを含むクリップ情報の `bdmvkit.clip`、チャプターマークとストリーム表を含むプレイリストの `bdmvkit.playlist`、ナビゲーション命令と `index.bdmv`・`MovieObject.bdmv` の `bdmvkit.hdmv`、`bdmvkit.uops` と `bdmvkit.formats`）。Python のコードが出す拒否とエラーもすべて同じです。
+移したもの：クリップの読み戻し（`bdmvkit.m2ts`。クリップ情報とチャプターマークのもとになるキーフレームと映像の範囲を読む `scan_m2ts`、プログラムマップテーブルのストリームを読む `stream_pids`、ストリームの種類を少しずつ読みながらその場で書き換えてセクションの CRC を作り直す `set_stream_types`）、プログラムからディスクのナビゲーションを書く部分（`bdmvkit.nav.write_program` と、それが使うもの：タイトル、プレイリスト、メニューとその検査の `bdmvkit.program`、EP マップを含むクリップ情報の `bdmvkit.clip`、チャプターマークとストリーム表を含むプレイリストの `bdmvkit.playlist`、ナビゲーション命令と `index.bdmv`・`MovieObject.bdmv` の `bdmvkit.hdmv`、`bdmvkit.uops` と `bdmvkit.formats`）、PGS 字幕（`bdmvkit.pgs`。`timeline`、`indexed`、`palette`、`picture_palette`、`rle`、`write_sup` と、トラックを読み戻す `forced_flags`、`decode`、`unrle`）、メニューの Interactive Graphics ストリーム（`bdmvkit.igs`。`quantize` と `auto_nav` を含む `ig_stream`）。Python のコードが出す拒否とエラーもすべて同じです。
 
-まだ移していないもの：PGS 字幕（`bdmvkit.pgs`）、メニューの Interactive Graphics ストリーム（`bdmvkit.igs`）、それに `bdmvkit.disc`、`bdmvkit.encode`、`bdmvkit.plan` と、`encode`・`build`・`plan` コマンド。
+まだ移していないもの：`bdmvkit.disc`、`bdmvkit.encode`、`bdmvkit.plan` と、`encode`・`build`・`plan` コマンド（ffmpeg を動かし、移した部分を組み合わせるところです）。
 
-Rust のコマンド `bdmvkit` は、`contract [--json]` と `--version` を Python のコマンドと同じように受け付けます。移した部分には専用のコマンドがあり、`tests/parity_cli.py` が bdmvkit 自身の関数を呼んで同じものを Python で用意しています：`scan CLIP.m2ts [--video-pid N]`、`pids CLIP.m2ts`、`retype CLIP.m2ts PID TYPE [PID TYPE ...] [--chunk BYTES]`、`program SPEC.json OUT [--move]`（JSON で書いたプログラム。クリップは `OUT/BDMV` にコピーするか移します）。`tests/test_rust_parity.py` は両方を同じ入力で 462 通りのコマンドラインについて動かし（1 バイトずつ組み立てたクリップと、その壊れたもの、bdmvkit が ffmpeg でエンコードしたクリップ：1080p と 1080i、AC-3・LPCM・DTS、32 本の音声トラック、字幕、メニューとポップアップメニュー。プログラムは、タイトル、チャプター、順番どおり・ランダム・シャッフルのプレイリスト、静止したメニューと動くメニュー、ポップアップメニュー、つなぎの映像、検査が出す拒否のすべて）、書いたり書き換えたりしたすべてのファイル、標準出力、エラーメッセージが同じバイトになることを確かめます。
+Rust のコマンド `bdmvkit` は、`contract [--json]` と `--version` を Python のコマンドと同じように受け付けます。移した部分には専用のコマンドがあり、`tests/parity_cli.py` が bdmvkit 自身の関数を呼んで同じものを Python で用意しています：`scan CLIP.m2ts [--video-pid N]`、`pids CLIP.m2ts`、`retype CLIP.m2ts PID TYPE [PID TYPE ...] [--chunk BYTES]`、`program SPEC.json OUT [--move]`（JSON で書いたプログラム。クリップは `OUT/BDMV` にコピーするか移します）、`sup SPEC.json OUT`（RGBA のフレームかインデックスの画像のキューから字幕トラックを作る）、`readsup FILE.sup`（トラックを読み戻す）、`ig SPEC.json OUT`（RGBA の画像からメニューのボタンを作る）。`tests/test_rust_parity.py` は両方を同じ入力で 583 通りのコマンドラインについて動かし（1 バイトずつ組み立てたクリップと、その壊れたもの、bdmvkit が ffmpeg でエンコードしたクリップ：1080p と 1080i、AC-3・LPCM・DTS、32 本の音声トラック、字幕、メニューとポップアップメニュー。プログラムは、タイトル、チャプター、順番どおり・ランダム・シャッフルのプレイリスト、静止したメニューと動くメニュー、ポップアップメニュー、つなぎの映像、検査が出す拒否のすべて。字幕は、間の詰まったキュー、強制表示、空のもの、途中で切れたもの、色の多いもの、色の書き方が正しくないもの。あらゆる種類のセグメントで切れたり壊れたりしたトラックと、ffmpeg がクリップから取り出したトラック。矢印の行き先のあるボタンとないボタン、色の多いボタンのメニューと、その拒否。ffmpeg が描いた画像）、書いたり書き換えたりしたすべてのファイル、標準出力、エラーメッセージが同じバイトになることを確かめます。
 
 ```sh
 cargo build --release --manifest-path rust/Cargo.toml   # rust/target/release/bdmvkit
@@ -191,7 +191,17 @@ cargo test --manifest-path rust/Cargo.toml
 python rust/tools/bench.py --minutes 3                  # 1 本のクリップで Python と Rust の時間を測る
 ```
 
-`rust/tools/bench.py` で測った値（5 回の中央値。Linux x86_64、4 CPU、Intel Xeon @ 2.10GHz、Python 3.13）：20 Mbit/s で 3 分の 1080p クリップ（456 MiB、2,489,792 ソースパケット）で、`scan` は Python で 0.39 秒、Rust で 0.11 秒、`retype` は 0.73 秒と 0.15 秒、`program`（1 分ごとにチャプターのある 1 タイトル。クリップは移す）は 0.34 秒と 0.10 秒でした。Python のコードは PES パケットの始まりのパケットしか見ないので、どちらも時間の多くはファイルの読み込みにかかっています。
+`rust/tools/bench.py` で測った値（5 回の中央値。Linux x86_64、4 CPU、Intel Xeon @ 2.10GHz、Python 3.13）：
+
+| コマンド | 入力 | Python | Rust |
+|---|---|---|---|
+| `scan` | 20 Mbit/s で 3 分の 1080p クリップ（456 MiB） | 0.40 秒 | 0.10 秒 |
+| `retype` | 同じクリップのコピーを書き換える | 0.62 秒 | 0.14 秒 |
+| `program` | その 1 タイトル。1 分ごとにチャプター | 0.39 秒 | 0.10 秒 |
+| `sup` | HD のテキストフレームのキュー 120 個（ffmpeg の drawtext） | 10.94 秒 | 0.80 秒 |
+| `ig` | 400 x 100 のボタン 8 個。3 つの状態とも色が多い | 1.24 秒 | 0.13 秒 |
+
+Python のコードは PES パケットの始まりのパケットしか見ないので、クリップではどちらも時間の多くはファイルの読み込みにかかっています。画像では Python のコードは 1 画素ずつ処理します。
 
 PyPI で公開しているのも oncemore が使っているのも、引き続き Python のパッケージです。Rust のクレートは公開していません。
 
