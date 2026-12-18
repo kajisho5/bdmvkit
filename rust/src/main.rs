@@ -12,11 +12,13 @@
 //!
 //! A BdmvError or an OSError is printed as `bdmvkit: ...` (exit status 1);
 //! an exception Python would not catch, as a traceback's last line. The
-//! Python command's `plan` is ported; `encode` and `build` are not.
+//! Python command's `encode`, `build`, `plan` and `contract` are here too.
 
 use std::io::Write;
 use std::process::ExitCode;
 
+use bdmvkit::disc::{self, Disc, DiscTitle, MenuArgs, MenuButton, TrackSpec};
+use bdmvkit::encode;
 use bdmvkit::errors::{open, os_error, uncaught, Error, Result};
 use bdmvkit::formats::Fps;
 use bdmvkit::json::{self, Json};
@@ -47,11 +49,11 @@ fn usage_error(usage: &str, msg: &str) -> ExitCode {
     ExitCode::from(2)
 }
 
-/// The Python command (bdmvkit/__main__.py): `contract [--json]` and
-/// `--version`; its other commands are not ported.
+/// The Python command (bdmvkit/__main__.py): `encode`, `build`, `plan`,
+/// `contract [--json]` and `--version`.
 fn bdmvkit_main(args: &[String]) -> ExitCode {
     let mut command = None;
-    for a in args {
+    for (k, a) in args.iter().enumerate() {
         match a.as_str() {
             "--version" if command.is_none() => {
                 println!("bdmvkit {VERSION}");
@@ -63,14 +65,9 @@ fn bdmvkit_main(args: &[String]) -> ExitCode {
             }
             "--json" if command == Some("contract") => {}
             "contract" if command.is_none() => command = Some("contract"),
-            "plan" if command.is_none() => {
-                let at = args.iter().position(|x| x == "plan").unwrap();
-                return plan_main(&args[at + 1..]);
-            }
-            "encode" | "build" if command.is_none() => {
-                eprintln!("{PROG}: {a} is not ported to Rust; the Python package has it");
-                return ExitCode::from(2);
-            }
+            "plan" if command.is_none() => return plan_main(&args[k + 1..]),
+            "encode" if command.is_none() => return encode_main(&args[k + 1..]),
+            "build" if command.is_none() => return build_main(&args[k + 1..]),
             other if command.is_none() && !other.starts_with('-') => {
                 return usage_error(USAGE, &format!("argument command: invalid choice: '{other}'"));
             }
@@ -86,6 +83,8 @@ fn bdmvkit_main(args: &[String]) -> ExitCode {
 
 const PLAN_USAGE: &str = "plan [-h] [--disc {bd25,bd50}] [--mode {titles,chapters}] [--floor FLOOR] \
 [--audio AUDIO] [--duration DURATION] [--reserve RESERVE] chapters";
+const ENCODE_USAGE: &str = "encode [-h] [--fps FPS] [--chapters CHAPTERS] [--fast] source clip";
+const BUILD_USAGE: &str = "build [-h] [--fast] disc out";
 
 /// argparse's test for an argument that is a negative number, not an option.
 fn negative_number(a: &str) -> bool {
@@ -101,9 +100,15 @@ fn negative_number(a: &str) -> bool {
     }
 }
 
-/// `bdmvkit plan ...`, its arguments read as argparse reads them.
-fn plan_args(args: &[String]) -> std::result::Result<Option<[Option<String>; 7]>, String> {
-    const OPTIONS: [&str; 6] = ["--disc", "--mode", "--floor", "--audio", "--duration", "--reserve"];
+/// A sub-command's option values and positional arguments.
+type Args = (Vec<Option<String>>, Vec<String>);
+
+/// A sub-command's arguments as argparse reads them: `options` (name,
+/// whether it takes a value; a flag's value is "" when given) and the
+/// positional arguments, in order. None: -h was given. An error starting
+/// "unrecognized" is the whole command's parser's.
+fn argparse(args: &[String], options: &[(&str, bool)], positionals: &[&str])
+            -> std::result::Result<Option<Args>, String> {
     // the option an argument names: exact, or a unique abbreviation (`--fl`, `--flo=6M`)
     let option_of = |a: &str| -> std::result::Result<Option<(usize, Option<String>)>, String> {
         if !a.starts_with('-') || a.len() == 1 {
@@ -113,11 +118,11 @@ fn plan_args(args: &[String]) -> std::result::Result<Option<[Option<String>; 7]>
             Some((n, v)) => (n, Some(v.to_string())),
             None => (a, None),
         };
-        if let Some(k) = OPTIONS.iter().position(|o| *o == name) {
+        if let Some(k) = options.iter().position(|o| o.0 == name) {
             return Ok(Some((k, inline)));
         }
         if name.starts_with("--") {
-            let hits: Vec<usize> = (0..OPTIONS.len()).filter(|k| OPTIONS[*k].starts_with(name)).collect();
+            let hits: Vec<usize> = (0..options.len()).filter(|k| options[*k].0.starts_with(name)).collect();
             if hits.len() > 1 {
                 return Err(format!("ambiguous option: {name}"));
             }
@@ -128,7 +133,7 @@ fn plan_args(args: &[String]) -> std::result::Result<Option<[Option<String>; 7]>
         Ok(None)
     };
     let is_option_like = |a: &str| a.starts_with('-') && a.len() > 1 && !negative_number(a) && !a.contains(' ');
-    let mut values: [Option<String>; 7] = Default::default();
+    let mut values: Vec<Option<String>> = vec![None; options.len()];
     let mut positional: Vec<String> = Vec::new();
     let mut extras: Vec<String> = Vec::new();
     let mut only_positional = false;
@@ -148,6 +153,12 @@ fn plan_args(args: &[String]) -> std::result::Result<Option<[Option<String>; 7]>
             return Ok(None);
         }
         match option_of(a)? {
+            Some((o, inline)) if !options[o].1 => {
+                if let Some(v) = inline {
+                    return Err(format!("argument {}: ignored explicit argument {}", options[o].0, repr_str(&v)));
+                }
+                values[o] = Some(String::new());
+            }
             Some((o, inline)) => {
                 let value = match inline {
                     Some(v) => v,
@@ -156,58 +167,87 @@ fn plan_args(args: &[String]) -> std::result::Result<Option<[Option<String>; 7]>
                             k += 1;
                             v.clone()
                         }
-                        _ => return Err(format!("argument {}: expected one argument", OPTIONS[o])),
+                        _ => return Err(format!("argument {}: expected one argument", options[o].0)),
                     },
                 };
-                values[o + 1] = Some(value);
+                values[o] = Some(value);
             }
             None if is_option_like(a) => extras.push(a.clone()),
             None => positional.push(a.clone()),
         }
     }
-    if positional.is_empty() {
-        return Err("the following arguments are required: chapters".into());
+    if positional.len() < positionals.len() {
+        return Err(format!("the following arguments are required: {}", positionals[positional.len()..].join(", ")));
     }
-    extras.extend(positional.drain(1..));
+    extras.extend(positional.drain(positionals.len()..));
     if !extras.is_empty() {
         return Err(format!("unrecognized arguments: {}", extras.join(" ")));
     }
-    for (o, choices) in [(1, ["bd25", "bd50"]), (2, ["titles", "chapters"])] {
-        if let Some(v) = &values[o] {
-            if !choices.contains(&v.as_str()) {
-                return Err(format!("argument {}: invalid choice: {}", OPTIONS[o - 1], repr_str(v)));
-            }
+    Ok(Some((values, positional)))
+}
+
+/// What a sub-command's parser gives, or the exit status for -h or an error.
+fn parsed(usage: &str, r: std::result::Result<Option<Args>, String>) -> std::result::Result<Args, ExitCode> {
+    match r {
+        Ok(Some(v)) => Ok(v),
+        Ok(None) => {
+            println!("usage: {PROG} {usage}");
+            Err(ExitCode::SUCCESS)
         }
+        // (the parser of the whole command reports what the sub-command's leaves)
+        Err(msg) if msg.starts_with("unrecognized") => Err(usage_error(USAGE, &msg)),
+        Err(msg) => Err(usage_error(usage, &msg)),
     }
-    if let Some(v) = &values[6] {
-        if bdmvkit::py::parse_float(v).is_none() {
-            return Err(format!("argument --reserve: invalid float value: {}", repr_str(v)));
+}
+
+/// How the Python command ends on an error: BdmvError, OSError, KeyError
+/// and ValueError (with its kinds) as `bdmvkit: ...`, anything else as a
+/// traceback.
+fn command_error(e: Error) -> ExitCode {
+    match e {
+        Error::Uncaught("ValueError" | "UnicodeDecodeError" | "KeyError" | "json.decoder.JSONDecodeError", msg) => {
+            eprintln!("{PROG}: {msg}");
         }
+        Error::Uncaught(kind, msg) => eprintln!(
+            "Traceback (most recent call last):\n  (the Rust implementation stands in for Python's traceback)\n{kind}: {msg}"
+        ),
+        e => eprintln!("{PROG}: {e}"),
     }
-    values[0] = Some(positional.remove(0));
-    Ok(Some(values))
+    ExitCode::from(1)
 }
 
 /// The Python command's `plan`: the plan as JSON on stdout, its warnings on
 /// stderr, exit status 1 when a title is below its floor or the disc is full.
 fn plan_main(args: &[String]) -> ExitCode {
-    let values = match plan_args(args) {
-        Ok(Some(v)) => v,
-        Ok(None) => {
-            println!("usage: {PROG} {PLAN_USAGE}");
-            return ExitCode::SUCCESS;
+    let options = [("--disc", true), ("--mode", true), ("--floor", true), ("--audio", true), ("--duration", true),
+                   ("--reserve", true)];
+    let (values, positional) = match parsed(PLAN_USAGE, argparse(args, &options, &["chapters"]).and_then(|r| {
+        if let Some((v, _)) = &r {
+            for (o, choices) in [(0, ["bd25", "bd50"]), (1, ["titles", "chapters"])] {
+                if let Some(x) = &v[o] {
+                    if !choices.contains(&x.as_str()) {
+                        return Err(format!("argument {}: invalid choice: {}", options[o].0, repr_str(x)));
+                    }
+                }
+            }
+            if let Some(x) = &v[5] {
+                if bdmvkit::py::parse_float(x).is_none() {
+                    return Err(format!("argument --reserve: invalid float value: {}", repr_str(x)));
+                }
+            }
         }
-        // (the parser of the whole command reports what the plan parser leaves)
-        Err(msg) if msg.starts_with("unrecognized") => return usage_error(USAGE, &msg),
-        Err(msg) => return usage_error(PLAN_USAGE, &msg),
+        Ok(r)
+    })) {
+        Ok(v) => v,
+        Err(code) => return code,
     };
-    let [chapters, disc, mode, floor, audio, duration, reserve] = values;
+    let [disc, mode, floor, audio, duration, reserve]: [Option<String>; 6] = values.try_into().unwrap();
     let run = || -> Result<Json> {
         let duration = match duration.filter(|d| !d.is_empty()) {
             Some(d) => Some(plan::seconds(&Json::Str(d))?),
             None => None,
         };
-        let sessions = plan::read_chapters(chapters.as_deref().unwrap(), duration)?;
+        let sessions = plan::read_chapters(&positional[0], duration)?;
         plan::plan_disc(&sessions, disc.as_deref().unwrap_or("bd50"), mode.as_deref().unwrap_or("titles"),
                         floor.map(Json::Str).as_ref(), &Json::Str(audio.unwrap_or("192k".into())),
                         reserve.map_or(0.03, |r| bdmvkit::py::parse_float(&r).unwrap()))
@@ -223,21 +263,64 @@ fn plan_main(args: &[String]) -> ExitCode {
             let ok = plan.get("all_above_floor") == Some(&Json::Bool(true)) && plan.get("fits") == Some(&Json::Bool(true));
             ExitCode::from(if ok { 0 } else { 1 })
         }
-        // ValueError and its kinds are caught as BdmvError is
-        Err(Error::Uncaught(kind, msg)) if matches!(kind, "ValueError" | "UnicodeDecodeError") => {
-            eprintln!("{PROG}: {msg}");
-            ExitCode::from(1)
+        Err(e) => command_error(e),
+    }
+}
+
+/// __main__._fps: "num/den" (or "num") as ints.
+fn fps_of(text: &str) -> Result<(i64, i64)> {
+    let (num, den) = text.split_once('/').unwrap_or((text, ""));
+    let num = bdmvkit::py::int_of(num)?;
+    Ok((num, if den.is_empty() { 1 } else { bdmvkit::py::int_of(den)? }))
+}
+
+/// The Python command's `encode`: a source encoded into a clip.
+fn encode_main(args: &[String]) -> ExitCode {
+    let options = [("--fps", true), ("--chapters", true), ("--fast", false)];
+    let (values, positional) = match parsed(ENCODE_USAGE, argparse(args, &options, &["source", "clip"])) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    let run = || -> Result<()> {
+        let fps = fps_of(values[0].as_deref().unwrap_or("24000/1001"))?;
+        // __main__._times
+        let chapters = match values[1].as_deref().filter(|t| !t.is_empty()) {
+            None => vec![0.0],
+            Some(text) => {
+                let mut out = Vec::new();
+                for t in text.split(',').filter(|t| !bdmvkit::py::strip(t).is_empty()) {
+                    match bdmvkit::py::parse_float(t) {
+                        Some(x) => out.push(x),
+                        None => return uncaught("ValueError", format!("could not convert string to float: {}",
+                                                                      repr_str(t))),
+                    }
+                }
+                out
+            }
+        };
+        encode::encode_clip(&positional[0], &positional[1], fps, &chapters, values[2].is_some())
+    };
+    match run() {
+        Ok(()) => {
+            println!("{}", positional[1]);
+            ExitCode::SUCCESS
         }
-        Err(Error::Uncaught(kind, msg)) => {
-            eprintln!(
-                "Traceback (most recent call last):\n  (the Rust implementation stands in for Python's traceback)\n{kind}: {msg}"
-            );
-            ExitCode::from(1)
+        Err(e) => command_error(e),
+    }
+}
+
+/// The Python command's `build`: a BDMV folder from a disc's JSON.
+fn build_main(args: &[String]) -> ExitCode {
+    let (values, positional) = match parsed(BUILD_USAGE, argparse(args, &[("--fast", false)], &["disc", "out"])) {
+        Ok(v) => v,
+        Err(code) => return code,
+    };
+    match build(&positional[0], &positional[1], values[0].is_some()) {
+        Ok(text) => {
+            println!("{text}");
+            ExitCode::SUCCESS
         }
-        Err(e) => {
-            eprintln!("{PROG}: {e}");
-            ExitCode::from(1)
-        }
+        Err(e) => command_error(e),
     }
 }
 
@@ -595,6 +678,235 @@ fn read_program(spec: &Json) -> Result<Program> {
         video: match spec.get("video") { Some(v) => string(v, "video")?, None => "1080".into() },
         transitions,
     })
+}
+
+// -- the JSON of `build`, read as bdmvkit/__main__.py reads it ------------------------
+
+/// The text of a JSON file as json.load(open(path, encoding="utf-8")) reads it.
+fn read_json_text(path: &str) -> Result<Json> {
+    let text = plan::read_text(path)?;
+    if text.starts_with('\u{feff}') {
+        return uncaught("json.decoder.JSONDecodeError",
+                        "Unexpected UTF-8 BOM (decode using utf-8-sig): line 1 column 1 (char 0)");
+    }
+    json::parse(&text)
+}
+
+/// o.get(key) of a dict, with its default.
+fn get_or<'a>(o: &'a Json, key: &str, default: &'a Json) -> Result<&'a Json> {
+    match o {
+        Json::Obj(_) => Ok(o.get(key).unwrap_or(default)),
+        _ => type_error("a dict"),
+    }
+}
+
+fn opt_string(v: &Json, what: &str) -> Result<Option<String>> {
+    match v {
+        Json::Null => Ok(None),
+        v => string(v, what).map(Some),
+    }
+}
+
+/// An int, or a bool (an int in Python), or None.
+fn opt_number(v: &Json, what: &str) -> Result<Option<i64>> {
+    match v {
+        Json::Null => Ok(None),
+        v => int(v, what).map(Some),
+    }
+}
+
+fn array<'a>(v: &'a Json, what: &str) -> Result<&'a [Json]> {
+    match v {
+        Json::Arr(a) => Ok(a),
+        _ => type_error(what),
+    }
+}
+
+/// int(value) of a JSON value.
+fn py_int_of(v: &Json, what: &str) -> Result<i64> {
+    match v {
+        Json::Int(i) => Ok(*i),
+        Json::Bool(b) => Ok(*b as i64),
+        Json::Float(x) if x.is_nan() => uncaught("ValueError", "cannot convert float NaN to integer"),
+        Json::Float(x) if x.is_infinite() => uncaught("OverflowError", "cannot convert float infinity to integer"),
+        Json::Float(x) => Ok(x.trunc() as i64),
+        Json::Str(s) => bdmvkit::py::int_of(s),
+        _ => type_error(what),
+    }
+}
+
+/// os.path.dirname
+fn dirname(p: &str) -> String {
+    let i = p.rfind('/').map_or(0, |i| i + 1);
+    let head = &p[..i];
+    if !head.is_empty() && head.chars().any(|c| c != '/') {
+        head.trim_end_matches('/').to_string()
+    } else {
+        head.to_string()
+    }
+}
+
+fn build(disc_path: &str, out: &str, fast: bool) -> Result<String> {
+    let spec = read_json_text(disc_path)?;
+    let base = dirname(&nav::abspath(disc_path));
+    // file(name): a path beside the JSON file, or None
+    let file = |v: Option<&Json>| -> Result<Option<String>> {
+        match v {
+            Some(v) if v.truthy() => Ok(Some(nav::join(&base, &string(v, "a file")?))),
+            _ => Ok(None),
+        }
+    };
+    let buttons = |v: &Json| -> Result<Vec<MenuButton>> {
+        let mut out = Vec::new();
+        for b in array(v, "buttons")? {
+            let id = string(req(b, "id")?, "id")?;
+            let x = py_int_of(req(b, "x")?, "x")?;
+            let y = py_int_of(req(b, "y")?, "y")?;
+            let selected = file(Some(req(b, "selected")?))?;
+            let activated = file(b.get("activated"))?;
+            let normal = file(b.get("normal"))?;
+            let action = opt_string(get_or(b, "action", &Json::Null)?, "action")?;
+            let mut nav = Vec::new();
+            match b.get("nav") {
+                None => {}
+                Some(Json::Obj(items)) => {
+                    for (k, v) in items {
+                        nav.push((k.clone(), string(v, "nav")?));
+                    }
+                }
+                Some(_) => return type_error("nav"),
+            }
+            out.push(MenuButton {
+                id, x, y, selected, activated, normal, action, nav,
+                auto: b.get("auto").is_some_and(|v| v.truthy()),
+                audio: opt_number(get_or(b, "audio", &Json::Null)?, "audio")?,
+                subtitle: opt_number(get_or(b, "subtitle", &Json::Null)?, "subtitle")?,
+                override_: opt_string(get_or(b, "override", &Json::Null)?, "override")?,
+            });
+        }
+        Ok(out)
+    };
+    let fps_default = Json::Str("24000/1001".into());
+    let mut d = Disc::new(opt_string(get_or(&spec, "first_play", &Json::Null)?, "first_play")?,
+                          opt_string(get_or(&spec, "title_key", &Json::Null)?, "title_key")?);
+    let empty = Json::Arr(vec![]);
+    let titles = array(get_or(&spec, "titles", &empty)?, "titles")?;
+    let default_audio = Json::Arr(vec![Json::Arr(vec![Json::Str("ac3".into()), Json::Int(2), Json::Str("und".into())])]);
+    for t in titles {
+        let clip = nav::join(&base, &string(req(t, "clip")?, "clip")?);
+        let fps = fps_of(&json::py_str(get_or(t, "fps", &fps_default)?))?;
+        let chapters = match t.get("chapters") {
+            None => vec![Num::Int(0)],
+            Some(c) => array(c, "chapters")?.iter().map(|c| match c {
+                Json::Bool(b) => Ok(Num::Int(*b as i64)),
+                c => num(c, "chapters"),
+            }).collect::<Result<_>>()?,
+        };
+        // [tuple(a) for a in audio]: each a list, or a str (its characters)
+        let mut tracks: Vec<Vec<Json>> = Vec::new();
+        for a in array(get_or(t, "audio", &default_audio)?, "audio")? {
+            tracks.push(match a {
+                Json::Arr(v) => v.clone(),
+                Json::Str(s) => s.chars().map(|c| Json::Str(c.to_string())).collect(),
+                _ => return type_error("audio"),
+            });
+        }
+        let subtitles = array(get_or(t, "subtitles", &empty)?, "subtitles")?.iter()
+            .map(|s| opt_string(s, "subtitles")).collect::<Result<Vec<_>>>()?;
+        let end = opt_string(get_or(t, "end", &Json::Null)?, "end")?;
+        let default_audio_track = opt_number(get_or(t, "default_audio", &Json::Null)?, "default_audio")?;
+        let default_subtitle = opt_number(get_or(t, "default_subtitle", &Json::Null)?, "default_subtitle")?;
+        let prohibit = array(get_or(t, "prohibit", &empty)?, "prohibit")?.iter()
+            .map(|s| string(s, "prohibit")).collect::<Result<Vec<_>>>()?;
+        // Disc.add_title's checks, in its order
+        if encode::format_of(fps).is_none() {
+            return Err(Error::Bdmv(format!("{}/{} fps has no Blu-ray format", fps.0, fps.1)));
+        }
+        let mut audio = Vec::new();
+        for a in &tracks {
+            if a.len() < 3 {
+                return uncaught("ValueError", format!("not enough values to unpack (expected at least 3, got {})", a.len()));
+            }
+            let codec = match &a[0] {
+                Json::Str(s) if disc::codec(s).is_some() => s.clone(),
+                Json::Arr(_) | Json::Obj(_) => return type_error("a codec"),
+                other => {
+                    let names: Vec<&str> = disc::CODECS.iter().map(|c| c.0).collect();
+                    return Err(Error::Bdmv(format!("unknown audio codec {} ({})", json::py_repr(other), names.join(", "))));
+                }
+            };
+            if a.len() > 4 {
+                return uncaught("TypeError", format!("rate_code() takes from 1 to 2 positional arguments but {} were given",
+                                                     a.len() - 2));
+            }
+            let rate = a.get(3).map(|r| int(r, "rate")).transpose()?;
+            bdmvkit::formats::rate_code(disc::codec(&codec).unwrap(), rate.unwrap_or(48000))?;
+            audio.push(TrackSpec { codec, channels: int(&a[1], "channels")?, lang: opt_string(&a[2], "a language")?, rate });
+        }
+        d.add_title(DiscTitle { clip, fps, chapters, audio, subtitles, end, default_audio: default_audio_track,
+                                default_subtitle, prohibit })?;
+    }
+    for p in array(get_or(&spec, "playlists", &empty)?, "playlists")? {
+        let id = string(req(p, "id")?, "id")?;
+        let items = req(p, "items")?;
+        let order = string(get_or(p, "order", &Json::Str("sequential".into()))?, "order")?;
+        let end = opt_string(get_or(p, "end", &Json::Null)?, "end")?;
+        if d.playlists.iter().any(|x| x.id == id) {
+            return Err(Error::Bdmv(format!("there is a playlist {} already", repr_str(&id))));
+        }
+        let mut out = Vec::new();
+        for it in array(items, "items")? {
+            out.push(match it {
+                Json::Int(_) | Json::Bool(_) => (json::py_str(it), None, None),
+                Json::Arr(v) if v.len() <= 3 => {
+                    let at = |k: usize| v.get(k).unwrap_or(&Json::Null);
+                    let first = if at(1).truthy() { Some(int(at(1), "first")?) } else { None };
+                    (json::py_str(at(0)), first, opt_number(at(2), "last")?)
+                }
+                Json::Arr(_) => return uncaught("ValueError", "too many values to unpack (expected 3)"),
+                _ => return type_error("a playlist item"),
+            });
+        }
+        d.add_playlist(id, out, order, end)?;
+    }
+    for (n, t) in titles.iter().enumerate() {
+        if t.get("popup").is_some_and(|v| v.truthy()) {
+            let popup = req(t, "popup")?;
+            if !matches!(popup, Json::Obj(_)) {
+                return type_error("popup");
+            }
+            let bs = buttons(req(popup, "buttons")?)?;
+            d.add_popup(n + 1, bs, opt_string(get_or(popup, "default", &Json::Null)?, "default")?)?;
+        }
+    }
+    for m in array(get_or(&spec, "menus", &empty)?, "menus")? {
+        let id = string(req(m, "id")?, "id")?;
+        let Some(background) = file(Some(req(m, "background")?))? else { return type_error("background") };
+        let bs = buttons(req(m, "buttons")?)?;
+        let fps = fps_of(&json::py_str(get_or(m, "fps", &fps_default)?))?;
+        let opt_num = |key: &str| -> Result<Option<Num>> {
+            match get_or(m, key, &Json::Null)? {
+                Json::Null => Ok(None),
+                v => num(v, key).map(Some),
+            }
+        };
+        d.add_menu(MenuArgs {
+            id, background, buttons: bs, fps,
+            default: opt_string(get_or(m, "default", &Json::Null)?, "default")?,
+            loop_: opt_number(get_or(m, "loop", &Json::Null)?, "loop")?,
+            end: opt_string(get_or(m, "end", &Json::Null)?, "end")?,
+            prohibit: array(get_or(m, "prohibit", &empty)?, "prohibit")?.iter()
+                .map(|s| string(s, "prohibit")).collect::<Result<Vec<_>>>()?,
+            seconds: opt_num("seconds")?,
+            music: file(m.get("music"))?,
+            loop_point: opt_num("loop_point")?,
+            still: m.get("still").is_some_and(|v| v.truthy()),
+        })?;
+    }
+    let play_all = get_or(&spec, "play_all", &Json::Bool(true))?.truthy();
+    let res = d.write(out, false, play_all, fast)?;
+    let chapters: Vec<String> = res.chapters.iter().map(|c| c.to_string()).collect();
+    Ok(format!("{out}: {} title(s), {} menu(s), chapters [{}]", res.titles, res.menus, chapters.join(", ")))
 }
 
 fn read_json(path: &str) -> Result<Json> {

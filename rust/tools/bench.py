@@ -17,7 +17,10 @@ text frames, pgs.indexed, pgs.palette and pgs.write_sup) and `ig` (a menu
 of 8 buttons, 400 x 100, in three states each of many colours:
 igs.ig_stream with igs.quantize), on pictures ffmpeg draws, and `plan`
 (the bdmvkit command: a chapter list of 1000 sessions on a BD-25, below
-their floors, with its warnings). The outputs are checked to be the same
+their floors, with its warnings), `encode` (the bdmvkit command: a
+30-second 1080p source, --fast, a chapter every 10 seconds) and `build` (the
+bdmvkit command: the clip as a title with a menu of 4 buttons, --fast),
+whose time is mostly ffmpeg's. The outputs are checked to be the same
 bytes."""
 
 import argparse
@@ -122,14 +125,39 @@ def main():
                             "audio": [{"coding": 0x81, "lang": "eng"}]}]}
         (tmp / "spec.json").write_text(json.dumps(spec))
         graphics(tmp)
+        subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i",
+                        "testsrc2=size=1920x1080:rate=24000/1001:duration=30", "-f", "lavfi", "-i",
+                        "sine=f=440:d=30:r=48000", "-c:v", "libx264", "-preset", "ultrafast", "-crf", "16",
+                        "-c:a", "flac", str(tmp / "enc.mkv")], check=True)
+        for k, colour in enumerate(("red", "green", "blue", "yellow")):
+            subprocess.run(["ffmpeg", "-hide_banner", "-v", "error", "-y", "-f", "lavfi", "-i",
+                            f"color=c={colour}:s=300x80", "-frames:v", "1", str(tmp / f"b{k}.png")], check=True)
+        os.link(clip, tmp / "feature.m2ts")
+        (tmp / "disc.json").write_text(json.dumps({
+            "titles": [{"clip": "feature.m2ts", "chapters": list(range(0, max(seconds, 1), 60)), "end": "menu:main"}],
+            "menus": [{"id": "main", "background": "b0.png", "buttons": [
+                {"id": f"b{k}", "x": 200 + 400 * k, "y": 800, "selected": f"b{k}.png",
+                 "activated": f"b{(k + 1) % 4}.png", "action": "title:1"} for k in range(4)]}]}))
         (tmp / "chapters.txt").write_text("".join(f"{k // 6}:{k % 6 * 10:02d}:00 Session {k + 1}\n"
                                                   for k in range(1000)), encoding="utf-8")
-        for name in ("scan", "retype", "program", "sup", "ig", "plan"):
+        for name in ("scan", "retype", "program", "sup", "ig", "plan", "encode", "build"):
             times = {"python": [], "rust": []}
             outs = {}
             for _ in range(args.runs):
                 for impl, cmd in (("python", python), ("rust", rust)):
-                    if name == "plan":
+                    if name in ("encode", "build"):
+                        cmd = [sys.executable, "-m", "bdmvkit"] if impl == "python" else rust
+                        target = tmp / f"{name}-{impl}"
+                        shutil.rmtree(target, ignore_errors=True)
+                        argv = (["encode", "enc.mkv", f"{target.name}.m2ts", "--fast", "--chapters", "0,10,20"]
+                                if name == "encode" else ["build", "disc.json", target.name, "--fast"])
+                        t, _ = timed(cmd + argv, tmp)
+                        if name == "encode":
+                            out = (tmp / f"{target.name}.m2ts").read_bytes()
+                        else:
+                            out = b"".join(p.relative_to(target).as_posix().encode() + b"\0" + p.read_bytes()
+                                           for p in sorted(target.rglob("*")) if p.is_file())
+                    elif name == "plan":
                         cmd = [sys.executable, "-m", "bdmvkit"] if impl == "python" else rust
                         t0 = time.perf_counter()
                         r = subprocess.run(cmd + ["plan", "chapters.txt", "--disc", "bd25", "--duration", "170:00:00"],

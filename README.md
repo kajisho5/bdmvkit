@@ -330,12 +330,13 @@ The tests encode real clips, write a disc, and read it back with
 
 The files' fixed bytes are checked as well.
 
-## Rust implementation (partial)
+## Rust implementation
 
-`rust/` holds a second implementation of part of bdmvkit in Rust (standard
-library only, no other crates), ported from bdmvkit's own Python source. It
-is phase 3 of oncemore's Rust roadmap, and partial: what it holds is
-complete and checked byte for byte, the rest is still Python only.
+`rust/` holds a second implementation of bdmvkit in Rust (standard library
+only, no other crates), ported from bdmvkit's own Python source. It is
+phase 3 of oncemore's Rust roadmap. Every command is ported and checked
+byte for byte; a few library options that no command uses are still Python
+only (below).
 
 Ported: reading a clip back (`bdmvkit.m2ts`: `scan_m2ts`, the key frames
 and the span of the pictures that the clip information and the chapter
@@ -351,14 +352,20 @@ chapter marks and stream tables; `bdmvkit.hdmv`, the navigation commands,
 `palette`, `picture_palette`, `rle` and `write_sup`, and `forced_flags`,
 `decode` and `unrle`, which read a track back) and the Interactive
 Graphics streams of menus (`bdmvkit.igs`: `ig_stream` with `quantize` and
-`auto_nav`) and the bit rate plan of a disc of sessions (`bdmvkit.plan`,
-the `plan` command), with every refusal and error of the Python code.
+`auto_nav`), the bit rate plan of a disc of sessions (`bdmvkit.plan`, the
+`plan` command), and encoding and building (`bdmvkit.encode` and
+`bdmvkit.disc`, the `encode` and `build` commands: the same ffmpeg and
+ffprobe command lines, run in the same order, the menus' and pop-up menus'
+clips, and the BDMV folder), with every refusal and error of the Python
+code.
 
-Not ported yet: `bdmvkit.disc` and `bdmvkit.encode`, with the `encode` and
-`build` commands (they run ffmpeg and put the ported layers together).
+Still Python only: the options of `encode.encode_clip` that the `encode`
+command does not use (several sound tracks, LPCM or copied sound, subtitle
+streams, an average bit rate) and `Disc`'s forced subtitle track and
+`move`, which `build` does not use.
 
-The Rust command `bdmvkit` takes `plan`, `contract [--json]` and
-`--version` as the Python command does, and commands for the ported layers, which
+The Rust command `bdmvkit` takes `encode`, `build`, `plan`, `contract
+[--json]` and `--version` as the Python command does, and commands for the ported layers, which
 `tests/parity_cli.py` gives in Python by calling bdmvkit's own functions:
 `scan CLIP.m2ts [--video-pid N]`, `pids CLIP.m2ts`, `retype CLIP.m2ts
 PID TYPE [PID TYPE ...] [--chunk BYTES]`, `program SPEC.json OUT
@@ -366,7 +373,7 @@ PID TYPE [PID TYPE ...] [--chunk BYTES]`, `program SPEC.json OUT
 `OUT/BDMV`), `sup SPEC.json OUT` (a subtitle track from cues of RGBA
 frames or index pictures), `readsup FILE.sup` (a track read back) and `ig
 SPEC.json OUT` (a menu's buttons from RGBA pictures).
-`tests/test_rust_parity.py` runs both on the same inputs, 808 command
+`tests/test_rust_parity.py` runs both on the same inputs, 892 command
 lines (clips made byte by byte, broken ones among them, and clips encoded
 by bdmvkit with ffmpeg: 1080p and 1080i, AC-3, LPCM and DTS, 32 sound
 tracks, subtitles, a menu and a pop-up menu; programs with titles,
@@ -377,7 +384,11 @@ colours; tracks cut and broken at every kind of segment, and one ffmpeg
 read out of a clip; menus of buttons with and without their arrows, of
 many colours, and their refusals; pictures ffmpeg drew; chapter lists as
 text and as JSON, of every form and every mistake `plan` reads, with
-their options), and checks that
+their options; `encode` and `build` with ffmpeg and ffprobe wrappers that
+log each call's arguments into a file compared like the others: sources
+with and without sound at every frame rate, discs of titles, playlists,
+still, moving and musical menus and pop-up menus, and their refusals and
+ffmpeg's errors), and checks that
 they give the same bytes: every file written or changed, standard output
 and the error messages.
 
@@ -392,17 +403,20 @@ CPUs, Intel Xeon @ 2.10GHz, Python 3.13):
 
 | command | input | Python | Rust |
 |---|---|---|---|
-| `scan` | a 3-minute 1080p clip at 20 Mbit/s (456 MiB) | 0.40 s | 0.10 s |
-| `retype` | the same clip, a copy retyped | 0.62 s | 0.14 s |
-| `program` | one title of it, a chapter a minute | 0.39 s | 0.10 s |
-| `sup` | 120 cues of HD text frames (ffmpeg's drawtext) | 10.94 s | 0.80 s |
-| `ig` | 8 buttons of 400 x 100, three states of many colours | 1.24 s | 0.13 s |
-| `plan` | 1000 sessions on a BD-25, below their floors | 0.15 s | 0.02 s |
+| `scan` | a 3-minute 1080p clip at 20 Mbit/s (456 MiB) | 0.45 s | 0.12 s |
+| `retype` | the same clip, a copy retyped | 0.72 s | 0.16 s |
+| `program` | one title of it, a chapter a minute | 0.40 s | 0.11 s |
+| `sup` | 120 cues of HD text frames (ffmpeg's drawtext) | 11.84 s | 0.95 s |
+| `ig` | 8 buttons of 400 x 100, three states of many colours | 1.35 s | 0.11 s |
+| `plan` | 1000 sessions on a BD-25, below their floors | 0.11 s | 0.01 s |
+| `encode` | a 30-second 1080p source, `--fast` | 5.58 s | 5.42 s |
+| `build` | the 3-minute clip as a title, a menu of 4 buttons, `--fast` | 1.89 s | 1.53 s |
 
 The Python code looks only at the packets that start a PES packet, so both
 spend much of their time on the clip reading the file; on the pictures the
 Python code works a pixel at a time. A plan takes Python little more than
-its start-up.
+its start-up. `encode` and `build` spend their time in ffmpeg, the same in
+both.
 
 The Python package is still the one released to PyPI and the one oncemore
 uses; the Rust crate is not published.
