@@ -1,5 +1,6 @@
-//! Playlists (.mpls): play items with their streams, and chapter marks
-//! (bdmvkit/playlist.py).
+//! Playlists (.mpls): play items with their streams, chapter marks, and
+//! the angle block of a multi-angle item (bdmvkit/playlist.py, which says
+//! where its layout comes from).
 
 use crate::errors::{uncaught, Result};
 use crate::formats::{rate_code, AUDIO_PID, CODING_H264, CODING_IG, CODING_PG, IG_PID, PG_PID, VERSION, VIDEO_PID};
@@ -76,6 +77,24 @@ pub struct Item {
     pub ig: bool,
     pub still: Still,
     pub uo: u64,
+    /// clip names of angles 2, 3 ... (empty: one angle)
+    pub angles: Vec<String>,
+}
+
+/// playlist.MULTI_ANGLE: is_multi_angle in the 16 bits whose low 4 are
+/// connection_condition (observed with libbluray).
+pub const MULTI_ANGLE: i64 = 0x0010;
+
+/// playlist.angle_block: number_of_angles, 8 bits written 0 (not seamless),
+/// then each angle's clip name, "M2TS" and ref_to_STC_id 0.
+pub fn angle_block(angles: &[String]) -> Result<Vec<u8>> {
+    let mut out = vec![byte(1 + angles.len() as i64)?, 0];
+    for name in angles {
+        out.extend(ascii(name)?);
+        out.extend_from_slice(b"M2TS");
+        out.push(0);
+    }
+    Ok(out)
 }
 
 fn stream_entry(out: &mut Vec<u8>, pid: i64, attr: Vec<u8>) -> Result<()> {
@@ -119,7 +138,7 @@ pub fn mpls(items: &[Item], marks: &[(i64, i64)], uo: u64) -> Result<Vec<u8>> {
         // connection_condition 1: the clips are not seamless; STC id 0
         let mut item = ascii(&it.clip)?;
         item.extend_from_slice(b"M2TS");
-        item.extend_from_slice(&u16_be(1)?);
+        item.extend_from_slice(&u16_be(1 | if it.angles.is_empty() { 0 } else { MULTI_ANGLE })?);
         item.push(0);
         item.extend_from_slice(&u32_be(it.in_time)?);
         item.extend_from_slice(&u32_be(it.out_time)?);
@@ -127,6 +146,9 @@ pub fn mpls(items: &[Item], marks: &[(i64, i64)], uo: u64) -> Result<Vec<u8>> {
         item.push(0);
         item.push(crate::py::u8_of(still_mode)?);
         item.extend_from_slice(&u16_be(still_time)?);
+        if !it.angles.is_empty() {
+            item.extend(angle_block(&it.angles)?);
+        }
         item.extend_from_slice(&u16_be(stn.len() as i64)?);
         item.extend(stn);
         body.extend_from_slice(&u16_be(item.len() as i64)?);
@@ -160,4 +182,32 @@ pub fn mpls(items: &[Item], marks: &[(i64, i64)], uo: u64) -> Result<Vec<u8>> {
     out.extend(pl);
     out.extend(mk);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(angles: &[&str]) -> Item {
+        Item {
+            clip: "00001".into(), in_time: 45000, out_time: 180000, video_format: 6, frame_rate: 1,
+            audio: vec![Track { coding: 0x81, channels: 2, lang: "eng".into(), rate: None }], pg: vec![], ig: false,
+            still: Still::Mode(0), uo: 0, angles: angles.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn an_angle_block_after_the_still_time() {
+        let one = mpls(&[item(&[])], &[], 0).unwrap();
+        let three = mpls(&[item(&["00002", "00003"])], &[], 0).unwrap();
+        assert_eq!(three.len(), one.len() + 2 + 2 * 10);
+        // the item starts after the playlist's 10 bytes (length, reserved,
+        // counts) and its own 2-byte length
+        let p = u32::from_be_bytes(three[8..12].try_into().unwrap()) as usize + 10 + 2;
+        assert_eq!(&three[p..p + 9], b"00001M2TS");
+        assert_eq!(&three[p + 9..p + 11], &[0x00, 0x11]); // is_multi_angle, connection_condition 1
+        assert_eq!(&three[p + 32..p + 34], &[3, 0]); // number_of_angles, not seamless
+        assert_eq!(&three[p + 34..p + 54], b"00002M2TS\x0000003M2TS\x00");
+        assert_eq!(&one[p + 9..p + 11], &[0x00, 0x01]);
+    }
 }

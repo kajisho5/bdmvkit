@@ -64,6 +64,8 @@ pub struct DiscTitle {
     pub default_subtitle: Option<i64>,
     pub prohibit: Vec<String>,
     pub forced_subtitle: Option<i64>,
+    /// clips of angles 2, 3 ...
+    pub angles: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -263,6 +265,7 @@ impl Disc {
                 popup: self.popup(n).is_some(),
                 popup_buttons: self.popup(n).map_or(vec![], |p| p.1.iter().map(button).collect()),
                 hold: false,
+                angles: t.angles.clone(),
             });
         }
         let mut menus = Vec::new();
@@ -329,13 +332,16 @@ fn round_int(x: f64) -> Result<i64> {
 /// disc._check_streams: the title's tracks are in its clip, with the PIDs
 /// the playlist gives them.
 fn check_streams(n: usize, t: &DiscTitle) -> Result<()> {
-    let pids: Vec<i64> = m2ts::stream_pids(&t.clip, m2ts::PMT_PID)?.iter().map(|p| p.0).collect();
-    let want = (0..t.audio.len()).map(|k| ("audio", AUDIO_PID, k))
-        .chain((0..t.subtitles.len()).map(|k| ("subtitle", PG_PID, k)));
-    for (kind, first, k) in want {
-        let pid = first + k as i64;
-        if !pids.contains(&pid) {
-            return bdmv(format!("title {n}: {kind} track {} is not in {} (no stream with PID {pid:#06x})", k + 1, t.clip));
+    let want: Vec<(&str, i64, usize)> = (0..t.audio.len()).map(|k| ("audio", AUDIO_PID, k))
+        .chain((0..t.subtitles.len()).map(|k| ("subtitle", PG_PID, k))).collect();
+    for clip in std::iter::once(&t.clip).chain(&t.angles) {
+        let pids: Vec<i64> = m2ts::stream_pids(clip, m2ts::PMT_PID)?.iter().map(|p| p.0).collect();
+        for &(kind, first, k) in &want {
+            let pid = first + k as i64;
+            if !pids.contains(&pid) {
+                return bdmv(format!("title {n}: {kind} track {} is not in {clip} (no stream with PID {pid:#06x})",
+                                    k + 1));
+            }
         }
     }
     Ok(())
@@ -560,7 +566,7 @@ const BUTTON: [Field; 11] = [
     ("audio", whole, "a whole number", true, Each::No), ("subtitle", whole, "a whole number", true, Each::No),
     ("override", text, "a string", true, Each::No),
 ];
-const TITLE: [Field; 10] = [
+const TITLE: [Field; 11] = [
     ("clip", name, "a file name", false, Each::No), ("fps", number_or_text, FPS, false, Each::No),
     ("chapters", LIST.0, LIST.1, false, Each::Is(number, "a number")),
     ("audio", LIST.0, LIST.1, false, Each::Own(track)),
@@ -569,6 +575,7 @@ const TITLE: [Field; 10] = [
     ("default_subtitle", whole, "a whole number", true, Each::No),
     ("forced_subtitle", whole, "a whole number", true, Each::No),
     ("prohibit", LIST.0, LIST.1, false, Each::Is(text, "a key name")),
+    ("angles", LIST.0, LIST.1, false, Each::Is(name, "a file name")),
 ];
 const POPUP: [Field; 2] = [("buttons", LIST.0, LIST.1, false, Each::No),
                            ("default", text, "a button id", true, Each::No)];

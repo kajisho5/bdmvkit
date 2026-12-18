@@ -18,7 +18,7 @@ only to encode.
 
 日本語の説明は [README.ja.md](README.ja.md) にあります。
 
-**Status: 0.11.** Titles with chapters, sound and subtitle tracks;
+**Status: 0.12.** Titles with chapters, sound and subtitle tracks;
 playlists (in order, at random or shuffled) and play all; menus whose
 buttons start titles, chapters, playlists and other menus, switch sound and
 subtitle tracks, or open a menu on a chosen button; loop counts, end-action
@@ -34,7 +34,9 @@ a raw Python error (what is refused: below); 0.11.2 refuses a still menu's
 picture that ffmpeg cannot decode, where 0.11.1 kept ffmpeg running for
 ever; 0.11.3 refuses a `disc.json` value of the wrong JSON type with a
 `BdmvError` that names it, and a title there may name its track of forced
-subtitles (`"forced_subtitle"`).
+subtitles (`"forced_subtitle"`). 0.12 adds titles with angles: other
+views of the same scene, switched with the remote's Angle key (with a
+break, not seamlessly: see below).
 
 ## Why
 
@@ -98,6 +100,23 @@ with the type the title declares, in the copy it puts on the disc:
 encode_clip("feature.mkv", "feature.m2ts", audio=[AudioTrack("feature.mkv", "copy", 8)])
 disc.add_title("feature.m2ts", audio=[("dtshd_ma", 8, "en")])
 ```
+
+A title can have angles: more clips of the same scene, which the viewer
+switches between with the remote's Angle key. The title's clip is angle 1.
+Encode each angle as the title is (the same sound and subtitle tracks,
+frame rate and chapter key frames) and as long: its pictures must start
+and end where angle 1's do.
+
+```python
+for name in ("stage", "left", "right"):
+    encode_clip(f"{name}.mov", f"{name}.m2ts", chapters=[0, 300])
+disc.add_title("stage.m2ts", chapters=[0, 300], angles=["left.m2ts", "right.m2ts"])
+```
+
+In `disc.json`, a title's `"angles": ["left.m2ts", "right.m2ts"]`. A
+playlist or play all that plays the title plays its angles too. A title
+with angles cannot have a pop-up menu (its buttons would be in angle 1's
+clip alone).
 
 A menu is a picture and its buttons. Each button is a picture of how it
 looks when selected (and, if given, when activated and before it is
@@ -207,8 +226,8 @@ version bump; a unit test fails when it is stale.
 ```
 
 `disc.json` takes what `Disc.add_title`, `add_playlist`, `add_menu` and
-`add_popup` take (see `python -m bdmvkit -h`), "forced_subtitle" among a
-title's keys. Its values are checked for their JSON type before anything is
+`add_popup` take (see `python -m bdmvkit -h`), "forced_subtitle" and
+"angles" among a title's keys. Its values are checked for their JSON type before anything is
 read: a value of the wrong type stops the build with a `BdmvError` that
 names it (`the disc description: titles[0].chapters[1] must be a number,
 not a string`). A key that is needed and missing is named too
@@ -277,6 +296,27 @@ How the disc is laid out:
 * A menu is an interactive title after the titles: its picture held as a
   still, with its buttons as an Interactive Graphics stream in its clip.
   The menus are encoded when the disc is written (ffmpeg).
+* A title with angles is one play item whose angle block names the clip of
+  each angle after the first; each angle is a clip of its own, numbered
+  after all the others (a disc without angles keeps its clip numbers), with
+  its own clip information and entry-point map. The angle block's fields
+  are those of the PlayItem() table in JP 4228767 B2 (Sony), which says
+  that the item's own clip is the first angle; that table is a draft, so
+  where the is_multi_angle flag sits (0x0010 of the 16 bits before
+  ref_to_STC_id) and the 10 bytes of an angle's entry were found by reading
+  playlists back with libbluray (`playlist.py`).
+* Angles change with a break, not seamlessly. The angle block says so
+  (`is_seamless_angle_change` 0), and a player changes angle by going on
+  in the other angle's clip from its key frame at the time reached
+  (libbluray: `bd_select_angle`, then `bd_seek_time`). A seamless change
+  needs the angles cut into interleaved units laid on the disc one angle
+  after the other, with the points where the angle may change marked in the
+  entry-point maps. The public descriptions bdmvkit is written from (the
+  patents above, US 7,720,355 B2) describe the idea but not the unit sizes,
+  the marks or how the clips must line up, and where the units lie on the
+  disc is the disc image's matter, not the BDMV folder's. The byte after
+  number_of_angles is 0 as a whole: no public description says whether
+  the final format splits it into more flags.
 
 What bdmvkit refuses (a `BdmvError`, and nothing written), beyond the
 checks the sections above name:
@@ -301,6 +341,11 @@ checks the sections above name:
 * a still menu's picture that ffmpeg cannot decode (one frame of it is
   decoded before the menu is encoded: looped, it kept ffmpeg trying for
   ever);
+* a title with more than 255 angles (number_of_angles is an 8-bit field;
+  no public description gives a lower limit players keep to), an angle
+  whose pictures do not start and end with angle 1's, an angle's clip
+  without the title's sound and subtitle tracks, and a pop-up menu on a
+  title with angles;
 * a `disc.json` value of the wrong JSON type (a list where an object goes,
   a string where a number goes, a number with a fraction where a track
   number goes, `true` where a title number goes).
@@ -342,6 +387,12 @@ The tests encode real clips, write a disc, and read it back with
   gets the navigation files 0.8.0 wrote, byte for byte;
 * that a pop-up menu opens over a playing title with the Pop-up Menu key and
   its buttons start another title or a chapter;
+* that a title with angles has the angle block in its play items, each
+  angle its own clip information with the streams of angle 1, and that
+  libbluray reads the angle count, plays each angle's clip and, with the
+  angle changed half way, goes on in the other clip at the same time;
+  ffprobe reads every angle's clip and ffmpeg's Blu-ray reader decodes
+  each angle (`tests/test_angles.py`);
 * the commands every kind of action, title, playlist and menu turns into;
 * that bad input stops with a `BdmvError` saying what is wrong
   (`tests/test_errors.py`).
@@ -363,7 +414,7 @@ the section CRC made again), the disc's navigation from a program
 (`bdmvkit.nav.write_program` with what it uses: `bdmvkit.program`, the
 titles, playlists, menus and their checks; `bdmvkit.clip`, the clip
 information with its EP map; `bdmvkit.playlist`, the playlists with their
-chapter marks and stream tables; `bdmvkit.hdmv`, the navigation commands,
+chapter marks, stream tables and angle blocks; `bdmvkit.hdmv`, the navigation commands,
 `index.bdmv` and `MovieObject.bdmv`; `bdmvkit.uops` and
 `bdmvkit.formats`), PGS subtitles (`bdmvkit.pgs`: `timeline`, `indexed`,
 `palette`, `picture_palette`, `rle` and `write_sup`, and `forced_flags`,
@@ -389,12 +440,13 @@ frames or index pictures), `readsup FILE.sup` (a track read back) and `ig
 SPEC.json OUT` (a menu's buttons from RGBA pictures), `encodeclip
 SPEC.json` (`encode.encode_clip` with every option) and `disc DISC.json OUT
 [--move] [--fast]` (`build`, the clips moved with `--move`).
-`tests/test_rust_parity.py` runs both on the same inputs, 1027 command
+`tests/test_rust_parity.py` runs both on the same inputs, 1059 command
 lines (clips made byte by byte, broken ones among them, and clips encoded
 by bdmvkit with ffmpeg: 1080p and 1080i, AC-3, LPCM and DTS, 32 sound
 tracks, subtitles, a menu and a pop-up menu; programs with titles,
 chapters, playlists in order, random and shuffled, still and moving menus,
-pop-up menus, transitions and every refusal of the checks; subtitle cues
+pop-up menus, transitions, titles with angles and every refusal of the
+checks; subtitle cues
 close together, forced, empty, cut short, of many colours and of bad
 colours; tracks cut and broken at every kind of segment, and one ffmpeg
 read out of a clip; menus of buttons with and without their arrows, of
@@ -406,7 +458,7 @@ with and without sound at every frame rate, several sound tracks, LPCM,
 copied sound, subtitle streams and average bit rates (x264 at an average
 bit rate is not the same twice, so there the clip is compared by its
 arguments), discs of titles, playlists, still, moving and musical menus and
-pop-up menus, forced subtitles, clips moved, every wrong JSON type of a
+pop-up menus, forced subtitles, angles, clips moved, every wrong JSON type of a
 disc description, and their refusals and ffmpeg's errors), and checks that
 they give the same bytes: every file written or changed, standard output
 and the error messages.

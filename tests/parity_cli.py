@@ -36,7 +36,8 @@ The JSON of `program`: {"titles": [TITLE], "playlists": [{"id", "items":
 "title_key", "fps", "video", "transitions": {name: clip}}, a TITLE {"id",
 "clip", "fps": [num, den], "chapters", "audio": [{"coding", "channels",
 "lang", "default", "rate"}], "subtitles": [{"lang", "default", "forced"}],
-"end", "prohibit", "popup", "popup_buttons": [BUTTON], "hold"}, a BUTTON
+"end", "prohibit", "popup", "popup_buttons": [BUTTON], "hold", "angles":
+[clip]}, a BUTTON
 {"id", "action", "audio", "subtitle", "transition", "override"}; ids and
 clips are required, every other key may be left out (the dataclasses'
 defaults).
@@ -111,7 +112,8 @@ def _program(spec):
         [program.Subtitle(s.get("lang", "und"), bool(s.get("default", False)), bool(s.get("forced", False)))
          for s in t.get("subtitles", [])],
         t.get("end"), list(t.get("prohibit", [])), bool(t.get("popup", False)),
-        [_button(b) for b in t.get("popup_buttons", [])], bool(t.get("hold", False))) for t in spec["titles"]]
+        [_button(b) for b in t.get("popup_buttons", [])], bool(t.get("hold", False)),
+        list(t.get("angles", []))) for t in spec["titles"]]
     playlists = [program.Playlist(p["id"], [program.PlaylistItem(i["title"], i.get("first", 1), i.get("last"))
                                             for i in p["items"]], p.get("order", "sequential"), p.get("end"))
                  for p in spec.get("playlists", [])]

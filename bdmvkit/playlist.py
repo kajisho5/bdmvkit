@@ -1,4 +1,17 @@
-"""Playlists (.mpls): play items with their streams, and chapter marks."""
+"""Playlists (.mpls): play items with their streams, and chapter marks.
+
+A play item with angles (a multi-angle title) names one clip per angle: its
+own clip is angle 1, and the angle block after its still time names the
+others. Where that block sits and what it holds is described in the BD-ROM
+patents of the format's makers: JP 4228767 B2 (Sony; its PlayItem() syntax
+table, and "is_seamless_angle_change": 0x0 an angle changed with a break,
+0x1 a seamless one) and CN 1856078 B, which say that the angle with
+angle_id 0 is the item's own clip and the loop names angles 1 to
+number_of_angles - 1. That table is a draft: it differs from what players
+read in where the is_multi_angle flag sits and in what an angle's entry
+holds, so those two were observed with libbluray (a test tool here, used
+through its public API, bluray.h), see angle_block.
+"""
 
 from .formats import (AUDIO_PID, CODING_H264, CODING_IG, CODING_PG, IG_PID, PG_PID, VERSION,
                       VIDEO_PID, rate_code)
@@ -20,19 +33,53 @@ def _pg_attr(lang, coding=CODING_PG):
     return bytes([coding]) + lang.encode("ascii") + b"\0"
 
 
+# is_multi_angle in the 16 bits after Clip_codec_identifier, whose low 4
+# bits are connection_condition. The draft table puts the flag at 0x0100;
+# libbluray 1.3.4 reads no angles there, and reads them with 0x0010 (a
+# PlayItem patched both ways and read back with bd_get_playlist_info's
+# angle_count)
+MULTI_ANGLE = 0x0010
+
+
+def angle_block(angles):
+    """The angle block of a play item whose other angles are the clips
+    `angles` (names, angle 2 first): number_of_angles (8 bits; the item's
+    own clip counted), then 8 bits written 0, then 10 bytes per angle.
+
+    The 8 bits after number_of_angles: the draft table gives them all to
+    is_seamless_angle_change, 0x0 meaning an angle changed with a break,
+    which is what bdmvkit writes (each angle its own clip, not interleaved).
+    No public description found says whether the final format gives some
+    of these bits to other flags, so all 8 are 0.
+
+    An angle's 10 bytes: libbluray reads the angle's clip from the first 5
+    (each angle's clip played after bd_select_angle, checked by its bytes),
+    and with 10 bytes an angle the stream table after the block reads back
+    right (with the draft's 14, name + ref_to_STC_id + IN_time + OUT_time,
+    it does not). The other 5 are written as the item's own Clip_codec_identifier
+    ("M2TS") and ref_to_STC_id (0), the fields that follow the clip name
+    in the item itself; libbluray shows nothing of them."""
+    out = _u8(1 + len(angles)) + _u8(0)
+    for name in angles:
+        out += name.encode("ascii") + b"M2TS" + _u8(0)
+    return out
+
+
 def mpls(items, marks, uo=0):
     """A playlist. items: [(clip name, in, out, video_format, frame_rate,
-    audio, pg, ig, still[, uo])] played one after the other, times in 45 kHz
+    audio, pg, ig, still[, uo[, angles]])] played one after the other, times in 45 kHz
     on each clip's time line, audio [(coding, channels, lang3, rate)], pg [lang3]
     (subtitles), ig: the clip carries menu buttons, still: 2 holds the
     last picture (a still menu), (1, s) holds it for s seconds, uo: the
-    item's UO mask; marks: chapter marks as (item index, time); uo: the
+    item's UO mask, angles: the clip names of its angles 2, 3 ... (a
+    multi-angle item: angle_block); marks: chapter marks as (item index, time); uo: the
     whole playlist's UO mask (the remote keys it does not allow)."""
     app = _u32(14) + bytes([0, 1]) + _u16(0) + uo.to_bytes(8, "big") + _u16(0)
     body = b""
     for it in items:
         clip, in_time, out_time, video_format, frame_rate, audio, pg, ig, still = it[:9]
         item_uo = it[9] if len(it) > 9 else 0
+        angles = it[10] if len(it) > 10 else ()
         stn = _u16(0) + bytes([1, len(audio), len(pg), int(ig), 0, 0, 0, 0]) + bytes(4)
         entry = _u8(1) + _u16(VIDEO_PID) + bytes(6)
         stn += _u8(len(entry)) + entry + _u8(5) + _video_attr(video_format, frame_rate)
@@ -47,9 +94,10 @@ def mpls(items, marks, uo=0):
             stn += _u8(len(entry)) + entry + _u8(5) + _pg_attr("und", CODING_IG)
         still_mode, still_time = still if isinstance(still, tuple) else (still, 0)
         # connection_condition 1: the clips are not seamless; STC id 0
-        item = clip.encode("ascii") + b"M2TS" + _u16(1) + _u8(0) + _u32(in_time) + \
+        flags = 1 | (MULTI_ANGLE if angles else 0)
+        item = clip.encode("ascii") + b"M2TS" + _u16(flags) + _u8(0) + _u32(in_time) + \
             _u32(out_time) + item_uo.to_bytes(8, "big") + _u8(0) + _u8(still_mode) + _u16(still_time) + \
-            _u16(len(stn)) + stn
+            (angle_block(angles) if angles else b"") + _u16(len(stn)) + stn
         body += _u16(len(item)) + item
     playlist = _u16(0) + _u16(len(items)) + _u16(0) + body
     playlist = _u32(len(playlist)) + playlist

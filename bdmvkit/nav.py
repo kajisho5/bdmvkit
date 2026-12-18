@@ -75,13 +75,15 @@ class Piece:
     hold: bool = False    # every chapter its own item held as a still (a slideshow)
     still: object = 0     # 2: hold the last picture (a still menu); (1, s): for s seconds
     uo: int = 0           # UO mask: the remote keys it does not allow (uops.mask)
+    angles: list = dataclasses.field(default_factory=list)   # clip names of angles 2, 3 ...
 
     def item(self, first=1, last=None):
         """PlayItem covering chapters first..last (1-based, inclusive)."""
         start = self.marks[first - 1]
         stop = self.marks[last] if last and last < len(self.marks) else self.end
-        return (self.clip, start, stop, self.video_format, self.frame_rate, self.audio, self.pg,
+        item = (self.clip, start, stop, self.video_format, self.frame_rate, self.audio, self.pg,
                 self.ig, self.still, self.uo)
+        return item + (self.angles,) if self.angles else item
 
 
 class Navigation:
@@ -334,7 +336,8 @@ def write_program(program, out_dir, move=True):
     # a clip used more than once is copied for all but its last use (moved
     # then, with `move`), and not moved at all when one use is in place
     sources = [t.clip for t in p.titles] + [m.clip for m in p.menus] + \
-        [p.transitions[key] for key in sorted({key[0] for key in p.link_transitions})]
+        [p.transitions[key] for key in sorted({key[0] for key in p.link_transitions})] + \
+        [a for t in p.titles for a in t.angles]
     uses = {}
     for src in sources:
         uses[os.path.abspath(src)] = uses.get(os.path.abspath(src), 0) + 1
@@ -352,10 +355,11 @@ def write_program(program, out_dir, move=True):
                 shutil.copyfile(src, dest)
         return dest
 
-    pieces, chapters = {}, []
+    pieces, chapters, spans = {}, [], {}
     for n, t in enumerate(p.titles, 1):
         name = f"{n:05d}"
         scan = scan_m2ts(t.clip)
+        spans[t.id] = (scan.first_pts, scan.end_pts)
         video_format, frame_rate = _codes(t.fps, p)
         audio = [(a.coding, a.channels, a.lang, a.rate) for a in t.audio]
         pg = [s.lang for s in t.subtitles]
@@ -411,6 +415,31 @@ def write_program(program, out_dir, move=True):
         _write(out_dir, os.path.join("CLIPINF", f"{name}.clpi"),
                clpi(scan, video_format, frame_rate, audio))
         clip(p.transitions[key], name)
+    # the angles' clips, after all the others (a disc without angles keeps
+    # its clip numbers): each its own clip with the title's streams, played
+    # from the same IN to OUT time as angle 1, so its pictures must span the
+    # same times
+    k = first + len({key[0] for key in p.link_transitions})
+    for t in p.titles:
+        piece = pieces[t.id]
+        first_pts, end_pts = spans[t.id]
+        for n, src in enumerate(t.angles, 2):
+            name = f"{k:05d}"
+            k += 1
+            scan = scan_m2ts(src)
+            if (scan.first_pts, scan.end_pts) != (first_pts, end_pts):
+                raise BdmvError(f"title {t.id!r}: angle {n} ({src}) has pictures from "
+                                f"{scan.first_pts / 90000:.3f} s to {scan.end_pts / 90000:.3f} s, "
+                                f"angle 1 from {first_pts / 90000:.3f} s to {end_pts / 90000:.3f} s; "
+                                "the angles of a title must start and end together")
+            _write(out_dir, os.path.join("CLIPINF", f"{name}.clpi"),
+                   clpi(scan, piece.video_format, piece.frame_rate, piece.audio, piece.pg))
+            types = audio_stream_types(t, src)
+            if types:
+                set_stream_types(clip(src, name), types)
+            else:
+                clip(src, name)
+            piece.angles.append(name)
     nav = Navigation(p)
     for n, (kind, ident, _) in enumerate(nav.titles, 1):
         items, marks = parts_items(_parts(p, nav, kind, ident, pieces))
@@ -434,13 +463,15 @@ def write_program(program, out_dir, move=True):
             "chapters": chapters}
 
 
-def audio_stream_types(title):
-    """{PID: stream type} the title's clip needs changed so that its sound
+def audio_stream_types(title, clip=None):
+    """{PID: stream type} the title's clip (or `clip`, one of its angles')
+    needs changed so that its sound
     tracks are marked as the title declares them. ffmpeg marks DTS by its
     channels (0x85 above 6, else 0x82), not by the extensions it carries, so
     a DTS track takes the declared DTS, DTS-HD or DTS-HD Master Audio type; a
     track of another kind than declared is an error."""
-    have = stream_pids(title.clip)
+    clip = clip or title.clip
+    have = stream_pids(clip)
     out = {}
     for k, a in enumerate(title.audio):
         got = have.get(AUDIO_PID + k)
@@ -450,7 +481,7 @@ def audio_stream_types(title):
             out[AUDIO_PID + k] = a.coding
         else:
             raise BdmvError(f"title {title.id!r}: sound track {k + 1} has stream type "
-                            f"{got:#04x} in {title.clip}, not the declared {a.coding:#04x}")
+                            f"{got:#04x} in {clip}, not the declared {a.coding:#04x}")
     return out
 
 

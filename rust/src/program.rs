@@ -5,7 +5,7 @@
 //!   menu:<id>:<button>  lastmenu  resume  audio:<n>  subtitle:<n>|off  stop
 
 use crate::errors::{bdmv, Result};
-use crate::formats::{rate_code, Fps, MAX_AUDIO_TRACKS};
+use crate::formats::{rate_code, Fps, MAX_ANGLES, MAX_AUDIO_TRACKS};
 use crate::py::{int_of, repr_str, Num};
 use crate::uops;
 
@@ -86,6 +86,8 @@ pub struct Title {
     pub popup: bool,
     pub popup_buttons: Vec<Button>,
     pub hold: bool,
+    /// Clips of its angles 2, 3 ... (`clip` is angle 1).
+    pub angles: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -307,6 +309,16 @@ impl Program {
                     return bdmv(format!("title {}: a pop-up menu's button ({}) cannot play a transition",
                                         repr_str(&t.id), repr_str(&b.id)));
                 }
+            }
+        }
+        for t in &self.titles {
+            if t.angles.len() + 1 > MAX_ANGLES {
+                return bdmv(format!("title {} has {} angles; a play item has at most {MAX_ANGLES} \
+                                     (number_of_angles is 8 bits)", repr_str(&t.id), t.angles.len() + 1));
+            }
+            if !t.angles.is_empty() && t.popup {
+                return bdmv(format!("title {}: a title with angles cannot have a pop-up menu (its buttons would \
+                                     be in angle 1's clip alone)", repr_str(&t.id)));
             }
         }
         if self.video != "1080" && self.video != "720" {
