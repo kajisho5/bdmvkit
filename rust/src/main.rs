@@ -5,6 +5,7 @@
 //!   bdmvkit scan CLIP.m2ts [--video-pid N]
 //!   bdmvkit pids CLIP.m2ts
 //!   bdmvkit retype CLIP.m2ts PID TYPE [PID TYPE ...] [--chunk BYTES]
+//!   bdmvkit program SPEC.json OUT [--move]
 //!
 //! A BdmvError or an OSError is printed as `bdmvkit: ...` (exit status 1);
 //! an exception Python would not catch, as a traceback's last line. The
@@ -13,8 +14,13 @@
 use std::io::Write;
 use std::process::ExitCode;
 
-use bdmvkit::errors::{Error, Result};
+use bdmvkit::errors::{open, os_error, uncaught, Error, Result};
+use bdmvkit::formats::Fps;
+use bdmvkit::json::{self, Json};
 use bdmvkit::m2ts;
+use bdmvkit::nav;
+use bdmvkit::program::{Audio, Button, Menu, Playlist, PlaylistItem, Program, Subtitle, Title};
+use bdmvkit::py::{repr_str, Num};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const PROG: &str = "bdmvkit";
@@ -24,6 +30,7 @@ const USAGES: &[(&str, &str)] = &[
     ("scan", "scan [-h] [--video-pid VIDEO_PID] clip"),
     ("pids", "pids [-h] clip"),
     ("retype", "retype [-h] [--chunk CHUNK] clip pid_type [pid_type ...]"),
+    ("program", "program [-h] [--move] spec out"),
 ];
 
 fn usage_error(usage: &str, msg: &str) -> ExitCode {
@@ -88,6 +95,7 @@ enum Parsed {
     Scan { clip: String, video_pid: i64 },
     Pids { clip: String },
     Retype { clip: String, pairs: Vec<i64>, chunk: i64 },
+    Program { spec: String, out: String, move_clips: bool },
 }
 
 /// The driver's command line, as its argparse parser reads it.
@@ -96,6 +104,7 @@ fn parse_args(args: &[String]) -> std::result::Result<Parsed, String> {
     let options: &[&str] = match command {
         "scan" => &["--video-pid"],
         "retype" => &["--chunk"],
+        "program" => &["--move"],
         _ => &[],
     };
     let mut values: Vec<(String, String)> = Vec::new();
@@ -118,6 +127,13 @@ fn parse_args(args: &[String]) -> std::result::Result<Parsed, String> {
         };
         if !options.contains(&name.as_str()) {
             return Err(format!("unrecognized arguments: {a}"));
+        }
+        if name == "--move" {
+            if inline.is_some() {
+                return Err(format!("argument --move: ignored explicit argument '{}'", inline.unwrap()));
+            }
+            values.push((name, String::new()));
+            continue;
         }
         let value = match inline {
             Some(v) => v,
@@ -148,6 +164,17 @@ fn parse_args(args: &[String]) -> std::result::Result<Parsed, String> {
             } else {
                 Ok(Parsed::Pids { clip })
             }
+        }
+        "program" => {
+            if positional.len() < 2 {
+                let missing = if positional.is_empty() { "spec, out" } else { "out" };
+                return Err(format!("the following arguments are required: {missing}"));
+            }
+            if positional.len() > 2 {
+                return Err(format!("unrecognized arguments: {}", positional[2..].join(" ")));
+            }
+            let move_clips = values.iter().any(|(n, _)| n == "--move");
+            Ok(Parsed::Program { spec: positional[0].clone(), out: positional[1].clone(), move_clips })
         }
         _ => {
             if positional.len() < 2 {
@@ -194,6 +221,207 @@ fn retype(clip: &str, pairs: &[i64], chunk: i64) -> Result<String> {
     Ok(String::new())
 }
 
+// -- the JSON of `program`, read as the driver's _program reads it -------------------
+
+fn key_error<T>(key: &str) -> Result<T> {
+    uncaught("KeyError", repr_str(key))
+}
+
+fn type_error<T>(what: &str) -> Result<T> {
+    uncaught("TypeError", format!("unexpected JSON for {what}"))
+}
+
+fn req<'a>(o: &'a Json, key: &str) -> Result<&'a Json> {
+    match o.get(key) {
+        Some(v) => Ok(v),
+        None => key_error(key),
+    }
+}
+
+/// A value that may be left out or null.
+fn opt<'a>(o: &'a Json, key: &str) -> Option<&'a Json> {
+    o.get(key).filter(|v| **v != Json::Null)
+}
+
+fn string(v: &Json, what: &str) -> Result<String> {
+    match v {
+        Json::Str(s) => Ok(s.clone()),
+        _ => type_error(what),
+    }
+}
+
+fn opt_str(o: &Json, key: &str) -> Result<Option<String>> {
+    opt(o, key).map(|v| string(v, key)).transpose()
+}
+
+fn int(v: &Json, what: &str) -> Result<i64> {
+    match v {
+        Json::Int(i) => Ok(*i),
+        Json::Bool(b) => Ok(*b as i64),
+        _ => type_error(what),
+    }
+}
+
+fn opt_int(o: &Json, key: &str) -> Result<Option<i64>> {
+    opt(o, key).map(|v| int(v, key)).transpose()
+}
+
+fn num(v: &Json, what: &str) -> Result<Num> {
+    match v {
+        Json::Int(i) => Ok(Num::Int(*i)),
+        Json::Float(x) => Ok(Num::Float(*x)),
+        _ => type_error(what),
+    }
+}
+
+fn flag(o: &Json, key: &str, default: bool) -> bool {
+    o.get(key).map_or(default, |v| v.truthy())
+}
+
+fn list<'a>(o: &'a Json, key: &str) -> Result<&'a [Json]> {
+    match o.get(key) {
+        None => Ok(&[]),
+        Some(Json::Arr(a)) => Ok(a),
+        Some(_) => type_error(key),
+    }
+}
+
+fn strings(o: &Json, key: &str) -> Result<Vec<String>> {
+    list(o, key)?.iter().map(|v| string(v, key)).collect()
+}
+
+fn fps(v: Option<&Json>) -> Result<Option<Fps>> {
+    match v {
+        None | Some(Json::Null) => Ok(None),
+        Some(Json::Arr(a)) if a.len() == 2 => Ok(Some((num(&a[0], "fps")?, num(&a[1], "fps")?))),
+        Some(_) => type_error("fps"),
+    }
+}
+
+fn button(b: &Json) -> Result<Button> {
+    Ok(Button {
+        id: string(req(b, "id")?, "id")?,
+        action: opt_str(b, "action")?,
+        audio: opt_int(b, "audio")?,
+        subtitle: opt_int(b, "subtitle")?,
+        transition: opt_str(b, "transition")?,
+        override_: opt_str(b, "override")?,
+    })
+}
+
+fn read_program(spec: &Json) -> Result<Program> {
+    let mut titles = Vec::new();
+    let Json::Arr(ts) = req(spec, "titles")? else { return type_error("titles") };
+    for t in ts {
+        let id = string(req(t, "id")?, "id")?;
+        let clip = string(req(t, "clip")?, "clip")?;
+        let fps = match t.get("fps") {
+            None => (Num::Int(24000), Num::Int(1001)),
+            v => match fps(v)? {
+                Some(f) => f,
+                None => return type_error("a title's fps"),
+            },
+        };
+        let chapters = match t.get("chapters") {
+            None => vec![Num::Float(0.0)],
+            Some(Json::Arr(a)) => a.iter().map(|c| num(c, "chapters")).collect::<Result<_>>()?,
+            Some(_) => return type_error("chapters"),
+        };
+        let mut audio = Vec::new();
+        for a in list(t, "audio")? {
+            audio.push(Audio {
+                coding: int(req(a, "coding")?, "coding")?,
+                channels: match a.get("channels") { Some(v) => int(v, "channels")?, None => 2 },
+                lang: match a.get("lang") { Some(v) => string(v, "lang")?, None => "und".into() },
+                default: flag(a, "default", false),
+                rate: match a.get("rate") { Some(v) => int(v, "rate")?, None => 48000 },
+            });
+        }
+        let mut subtitles = Vec::new();
+        for s in list(t, "subtitles")? {
+            subtitles.push(Subtitle {
+                lang: match s.get("lang") { Some(v) => string(v, "lang")?, None => "und".into() },
+                default: flag(s, "default", false),
+                forced: flag(s, "forced", false),
+            });
+        }
+        titles.push(Title {
+            id, clip, fps, chapters, audio, subtitles,
+            end: opt_str(t, "end")?,
+            prohibit: strings(t, "prohibit")?,
+            popup: flag(t, "popup", false),
+            popup_buttons: list(t, "popup_buttons")?.iter().map(button).collect::<Result<_>>()?,
+            hold: flag(t, "hold", false),
+        });
+    }
+    let mut playlists = Vec::new();
+    for p in list(spec, "playlists")? {
+        let id = string(req(p, "id")?, "id")?;
+        let Json::Arr(items) = req(p, "items")? else { return type_error("items") };
+        let mut out = Vec::new();
+        for i in items {
+            out.push(PlaylistItem {
+                title: string(req(i, "title")?, "title")?,
+                first: match i.get("first") { Some(v) => int(v, "first")?, None => 1 },
+                last: opt_int(i, "last")?,
+            });
+        }
+        playlists.push(Playlist {
+            id, items: out,
+            order: match p.get("order") { Some(v) => string(v, "order")?, None => "sequential".into() },
+            end: opt_str(p, "end")?,
+        });
+    }
+    let mut menus = Vec::new();
+    for m in list(spec, "menus")? {
+        let id = string(req(m, "id")?, "id")?;
+        let clip = string(req(m, "clip")?, "clip")?;
+        let Json::Arr(bs) = req(m, "buttons")? else { return type_error("buttons") };
+        menus.push(Menu {
+            id, clip,
+            buttons: bs.iter().map(button).collect::<Result<_>>()?,
+            fps: fps(m.get("fps"))?,
+            default: opt_str(m, "default")?,
+            still: flag(m, "still", true),
+            still_time: opt_int(m, "still_time")?,
+            loop_point: opt(m, "loop_point").map(|v| num(v, "loop_point")).transpose()?,
+            loop_: opt_int(m, "loop")?,
+            end: opt_str(m, "end")?,
+            music: flag(m, "music", false),
+            prohibit: strings(m, "prohibit")?,
+        });
+    }
+    let mut transitions = Vec::new();
+    match spec.get("transitions") {
+        None => {}
+        Some(Json::Obj(items)) => {
+            for (k, v) in items {
+                transitions.push((k.clone(), string(v, "transitions")?));
+            }
+        }
+        Some(_) => return type_error("transitions"),
+    }
+    Ok(Program {
+        titles, playlists, menus,
+        first_play: opt_str(spec, "first_play")?,
+        title_key: opt_str(spec, "title_key")?,
+        fps: fps(spec.get("fps"))?,
+        video: match spec.get("video") { Some(v) => string(v, "video")?, None => "1080".into() },
+        transitions,
+    })
+}
+
+fn write_program(spec_path: &str, out_dir: &str, move_clips: bool) -> Result<String> {
+    use std::io::Read;
+    let mut text = String::new();
+    open(spec_path)?.read_to_string(&mut text).map_err(|e| os_error(&e, spec_path))?;
+    let spec = json::parse(&text)?;
+    let written = nav::write_program(&read_program(&spec)?, out_dir, move_clips)?;
+    let chapters: Vec<String> = written.chapters.iter().map(|c| c.to_string()).collect();
+    Ok(format!("titles {}\nplaylists {}\nchapters {}", written.titles, written.playlists.join(" "),
+               chapters.join(" ")))
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() || !USAGES.iter().any(|u| u.0 == args[0]) {
@@ -212,6 +440,7 @@ fn main() -> ExitCode {
         Parsed::Scan { clip, video_pid } => scan(&clip, video_pid),
         Parsed::Pids { clip } => pids(&clip),
         Parsed::Retype { clip, pairs, chunk } => retype(&clip, &pairs, chunk),
+        Parsed::Program { spec, out, move_clips } => write_program(&spec, &out, move_clips),
     };
     match result {
         Ok(text) => {
