@@ -169,7 +169,6 @@ if __name__ == "__main__":
     unittest.main()
 
 
-@unittest.skipUnless(ENCODE_OK and shutil.which("ffprobe"), "needs ffmpeg with libx264")
 class DiscDescription(unittest.TestCase):
     """A disc description (build's JSON) of the wrong types is refused with
     a BdmvError naming the value, before anything is read (0.11.3)."""
@@ -224,6 +223,7 @@ class DiscDescription(unittest.TestCase):
                                                        "must be a list, not a string\n"))
 
 
+@unittest.skipUnless(ENCODE_OK and shutil.which("ffprobe"), "needs ffmpeg with libx264")
 class MenuPicture(unittest.TestCase):
     """A still menu's picture that ffmpeg cannot decode is refused; looped,
     it kept ffmpeg (and the build) running for ever (0.11.1); 0.11.2 refuses it."""
