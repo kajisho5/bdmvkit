@@ -301,6 +301,54 @@ The tests encode real clips, write a disc, and read it back with
 
 The files' fixed bytes are checked as well.
 
+## Rust implementation (partial)
+
+`rust/` holds a second implementation of part of bdmvkit in Rust (standard
+library only, no other crates), ported from bdmvkit's own Python source. It
+is phase 3 of oncemore's Rust roadmap, and partial: what it holds is
+complete and checked byte for byte, the rest is still Python only.
+
+Ported: reading a clip back (`bdmvkit.m2ts`: `scan_m2ts`, the key frames
+and the span of the pictures that the clip information and the chapter
+marks are made from; `stream_pids`, the streams of the program map table;
+`set_stream_types`, the streams retyped in place a piece at a time, with
+the section CRC made again; with every refusal and error of the Python
+code).
+
+Not ported yet: the clip information, playlists, `index.bdmv`,
+`MovieObject.bdmv` and the navigation commands (`bdmvkit.clip`,
+`bdmvkit.playlist`, `bdmvkit.hdmv`, `bdmvkit.nav`, `bdmvkit.program`),
+PGS subtitles (`bdmvkit.pgs`), the Interactive Graphics streams of menus
+(`bdmvkit.igs`), and `bdmvkit.disc`, `bdmvkit.encode` and `bdmvkit.plan`
+with the `encode`, `build` and `plan` commands.
+
+The Rust command `bdmvkit` takes `contract [--json]` and `--version` as
+the Python command does, and commands for the ported layers, which
+`tests/parity_cli.py` gives in Python by calling bdmvkit's own functions:
+`scan CLIP.m2ts [--video-pid N]`, `pids CLIP.m2ts` and `retype CLIP.m2ts
+PID TYPE [PID TYPE ...] [--chunk BYTES]`. `tests/test_rust_parity.py` runs
+both on the same inputs, 290 command lines (clips made byte by byte,
+broken ones among them, and clips encoded by bdmvkit with ffmpeg: 1080p
+and 1080i, AC-3, LPCM and DTS, 32 sound tracks, subtitles, a menu and a
+pop-up menu), and checks that they give the same bytes: the clips changed
+in place, standard output and the error messages.
+
+```sh
+cargo build --release --manifest-path rust/Cargo.toml   # rust/target/release/bdmvkit
+cargo test --manifest-path rust/Cargo.toml
+python rust/tools/bench.py --minutes 3                  # Python and Rust timed on one clip
+```
+
+Measured with `rust/tools/bench.py` (median of 5 runs; Linux x86_64, 4
+CPUs, Intel Xeon @ 2.10GHz, Python 3.13): a 3-minute 1080p clip at 20
+Mbit/s (456 MiB, 2,489,696 source packets) is scanned in 0.40 s by Python
+and 0.12 s by Rust, and retyped in 0.74 s and 0.15 s. The Python code looks
+only at the packets that start a PES packet, so both spend much of their
+time reading the file.
+
+The Python package is still the one released to PyPI and the one oncemore
+uses; the Rust crate is not published.
+
 ## Support
 
 bdmvkit is free and stays free. If it saves you time, you can support its

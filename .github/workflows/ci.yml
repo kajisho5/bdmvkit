@@ -23,7 +23,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y ffmpeg libbluray2
-      - name: Tests (every test runs here; none may be skipped)
+      - name: Rust toolchain (the Rust implementation in rust/)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Rust unit tests
+        run: cargo test --manifest-path rust/Cargo.toml
+      - name: Tests, with the Rust parity test (every test runs here; none may be skipped)
         run: |
           set -o pipefail
           python -m unittest discover -s tests -t . -v 2>&1 | tee tests.log
@@ -40,5 +46,11 @@ jobs:
       - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
-      - name: Tests (no external tools)
+      - name: Rust toolchain (the Rust implementation in rust/)
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup default stable
+      - name: Rust unit tests
+        run: cargo test --manifest-path rust/Cargo.toml
+      - name: Tests (no external tools but cargo)
         run: python -m unittest discover -s tests -t . -v

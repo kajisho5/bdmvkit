@@ -1,0 +1,218 @@
+//! What the port needs of Python's own behaviour: round() (half to even),
+//! repr() of a str and of a float, and struct.pack's range checks.
+
+use crate::errors::{uncaught, Result};
+
+/// Python's round(x) for a float: the nearest integer, halves to even.
+pub fn round(x: f64) -> i64 {
+    x.round_ties_even() as i64
+}
+
+/// str() of an int or a float that Python holds as one or the other: the
+/// frame lengths of ps._FRAME are ints but for 3753.75 and 1501.5.
+pub fn num(x: f64) -> String {
+    if x.fract() == 0.0 && x.abs() < 1e16 {
+        format!("{}", x as i64)
+    } else {
+        format!("{x}")
+    }
+}
+
+fn printable(c: char) -> bool {
+    let u = c as u32;
+    !(u < 0x20
+        || (0x7F..=0xA0).contains(&u)
+        || u == 0xAD
+        || u == 0x1680
+        || (0x2000..=0x200F).contains(&u)
+        || (0x2028..=0x202F).contains(&u)
+        || (0x205F..=0x2064).contains(&u)
+        || u == 0x3000
+        || u == 0xFEFF
+        || (0xD800..=0xF8FF).contains(&u))
+}
+
+/// repr() of a str (the printable test covers the characters that matter
+/// here: ASCII, Latin-1 and the common separators and format characters).
+pub fn repr_str(s: &str) -> String {
+    let quote = if s.contains('\'') && !s.contains('"') { '"' } else { '\'' };
+    let mut out = String::new();
+    out.push(quote);
+    for c in s.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            c if c == quote => {
+                out.push('\\');
+                out.push(c);
+            }
+            c if printable(c) => out.push(c),
+            c if (c as u32) < 0x100 => out.push_str(&format!("\\x{:02x}", c as u32)),
+            c if (c as u32) < 0x10000 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push_str(&format!("\\U{:08x}", c as u32)),
+        }
+    }
+    out.push(quote);
+    out
+}
+
+/// struct.pack_into(">I", buf, at, v)
+pub fn put_u32(buf: &mut [u8], at: usize, v: i64) -> Result<()> {
+    if !(0..=0xFFFF_FFFF).contains(&v) {
+        return uncaught("struct.error", "'I' format requires 0 <= number <= 4294967295");
+    }
+    buf[at..at + 4].copy_from_slice(&(v as u32).to_be_bytes());
+    Ok(())
+}
+
+/// struct.pack_into(">H", buf, at, v)
+pub fn put_u16(buf: &mut [u8], at: usize, v: i64) -> Result<()> {
+    if !(0..=0xFFFF).contains(&v) {
+        return uncaught("struct.error", "'H' format requires 0 <= number <= 65535");
+    }
+    buf[at..at + 2].copy_from_slice(&(v as u16).to_be_bytes());
+    Ok(())
+}
+
+/// struct.pack_into(">B", buf, at, v)
+pub fn put_u8(buf: &mut [u8], at: usize, v: i64) -> Result<()> {
+    if !(0..=0xFF).contains(&v) {
+        return uncaught("struct.error", "'B' format requires 0 <= number <= 255");
+    }
+    buf[at] = v as u8;
+    Ok(())
+}
+
+/// struct.pack(">I", v)
+pub fn u32_be(v: i64) -> Result<[u8; 4]> {
+    let mut b = [0; 4];
+    put_u32(&mut b, 0, v)?;
+    Ok(b)
+}
+
+/// struct.pack(">H", v)
+pub fn u16_be(v: i64) -> Result<[u8; 2]> {
+    let mut b = [0; 2];
+    put_u16(&mut b, 0, v)?;
+    Ok(b)
+}
+
+/// bytes((v,)): a byte from an int
+pub fn byte(v: i64) -> Result<u8> {
+    if !(0..=0xFF).contains(&v) {
+        return uncaught("ValueError", "bytes must be in range(0, 256)");
+    }
+    Ok(v as u8)
+}
+
+
+/// A number as Python holds it after json.load or argparse: an int or a
+/// float (their str() differs: "1" and "1.0").
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Num {
+    Int(i64),
+    Float(f64),
+}
+
+impl Num {
+    pub fn f(self) -> f64 {
+        match self {
+            Num::Int(i) => i as f64,
+            Num::Float(x) => x,
+        }
+    }
+}
+
+impl std::fmt::Display for Num {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Num::Int(i) => write!(f, "{i}"),
+            Num::Float(x) => write!(f, "{}", float_repr(*x)),
+        }
+    }
+}
+
+/// repr() of a float: the shortest digits that read back the same, in
+/// fixed notation from 1e-4 up to 1e16, in exponent notation outside.
+pub fn float_repr(x: f64) -> String {
+    if x.is_nan() {
+        return "nan".into();
+    }
+    if x.is_infinite() {
+        return if x > 0.0 { "inf".into() } else { "-inf".into() };
+    }
+    let sci = format!("{:e}", x.abs());
+    let (mant, exp) = sci.split_once('e').unwrap();
+    let exp: i32 = exp.parse().unwrap();
+    let digits: String = mant.chars().filter(|c| *c != '.').collect();
+    let sign = if x.is_sign_negative() { "-" } else { "" };
+    let body = if (-4..16).contains(&exp) {
+        if exp >= 0 {
+            let e = exp as usize;
+            if digits.len() <= e + 1 {
+                format!("{digits}{}.0", "0".repeat(e + 1 - digits.len()))
+            } else {
+                format!("{}.{}", &digits[..e + 1], &digits[e + 1..])
+            }
+        } else {
+            format!("0.{}{digits}", "0".repeat((-exp - 1) as usize))
+        }
+    } else {
+        let tail = if digits.len() > 1 { format!(".{}", &digits[1..]) } else { String::new() };
+        format!("{}{tail}e{}{:02}", &digits[..1], if exp < 0 { '-' } else { '+' }, exp.abs())
+    };
+    format!("{sign}{body}")
+}
+
+/// a // b, Python's floor division of integers.
+pub fn floordiv(a: i64, b: i64) -> Result<i64> {
+    if b == 0 {
+        return uncaught("ZeroDivisionError", "integer division or modulo by zero");
+    }
+    let q = a / b;
+    Ok(if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn float_reprs() {
+        for (x, want) in [(1.0, "1.0"), (-0.5, "-0.5"), (1e-5, "1e-05"), (1.5e-5, "1.5e-05"), (1e16, "1e+16"),
+                          (123456789012345.6, "123456789012345.6"), (0.0001, "0.0001"), (2.5e100, "2.5e+100"), (-0.0, "-0.0")] {
+            assert_eq!(float_repr(x), want);
+        }
+        assert_eq!(floordiv(-90000, 7).unwrap(), -12858);
+        assert_eq!(floordiv(90000, -7).unwrap(), -12858);
+        assert_eq!(-floordiv(-90000, 3003).unwrap(), 30);
+    }
+
+    #[test]
+    fn rounds_half_to_even() {
+        assert_eq!(round(0.5), 0);
+        assert_eq!(round(1.5), 2);
+        assert_eq!(round(2.5), 2);
+        assert_eq!(round(-0.5), 0);
+        assert_eq!(round(2.4999), 2);
+    }
+
+    #[test]
+    fn repr_like_python() {
+        assert_eq!(repr_str("en"), "'en'");
+        assert_eq!(repr_str("it's"), "\"it's\"");
+        assert_eq!(repr_str("a\tb\\"), "'a\\tb\\\\'");
+        assert_eq!(repr_str("\u{7f}é"), "'\\x7fé'");
+    }
+
+    #[test]
+    fn struct_ranges() {
+        let mut b = [0u8; 4];
+        assert!(put_u32(&mut b, 0, -1).is_err());
+        assert!(put_u16(&mut b, 0, 65536).is_err());
+        put_u16(&mut b, 1, 0x1234).unwrap();
+        assert_eq!(b, [0, 0x12, 0x34, 0]);
+    }
+}

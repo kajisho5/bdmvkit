@@ -4,3 +4,4 @@ build/
 dist/
 *.m2ts
 *.sup
+rust/target/

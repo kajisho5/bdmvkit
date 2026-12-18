@@ -1,0 +1,24 @@
+[package]
+name = "bdmvkit"
+version = "0.11.0"
+edition = "2021"
+rust-version = "1.82"
+description = "Blu-ray (BDMV) authoring: transport stream scanning and the navigation files (a Rust port of the Python package, byte for byte)"
+license = "LGPL-3.0-or-later"
+repository = "https://github.com/kajisho5/bdmvkit"
+readme = "../README.md"
+# not on crates.io: the Python package is the released one
+publish = false
+
+[lib]
+name = "bdmvkit"
+path = "src/lib.rs"
+
+[[bin]]
+name = "bdmvkit"
+path = "src/main.rs"
+
+[dependencies]
+
+[profile.release]
+codegen-units = 1
