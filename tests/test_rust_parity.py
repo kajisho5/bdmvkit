@@ -29,7 +29,8 @@ transitions) and the refusals of their checks.
 
 Where Python stops with a traceback (an exception the driver does not
 catch), the Rust command prints a stand-in; there only the traceback's last
-line is compared. Help text and argparse's own errors differ between Python
+line is compared (Python 3.11's words for a struct range error read as
+the newer ones, OLDER_WORDS). Help text and argparse's own errors differ between Python
 versions: there only the exit status is compared. The synthetic cases need
 cargo alone; the ffmpeg cases are skipped without ffmpeg (CI on Ubuntu
 installs it and fails on any skip).
@@ -68,6 +69,12 @@ def setUpModule():
             BIN = msg["executable"]
     if not BIN:
         raise RuntimeError("cargo built no bdmvkit executable")
+
+
+# Python 3.11 words some struct range errors differently from 3.12 and later,
+# whose words the Rust stand-in prints: the older line is read as the newer.
+OLDER_WORDS = {b"struct.error: argument out of range":
+               b"struct.error: 'I' format requires 0 <= number <= 4294967295"}
 
 
 class Case:
@@ -115,7 +122,8 @@ class Parity(unittest.TestCase):
         self.assertEqual(rs.stdout, py.stdout, f"{name}: standard output")
         if py.stderr.startswith(b"Traceback (most recent call last):"):
             self.assertTrue(rs.stderr.startswith(b"Traceback (most recent call last):"), f"{name}: {rs.stderr!r}")
-            self.assertEqual(rs.stderr.splitlines()[-1], py.stderr.splitlines()[-1], f"{name}: the exception")
+            last = py.stderr.splitlines()[-1]
+            self.assertEqual(rs.stderr.splitlines()[-1], OLDER_WORDS.get(last, last), f"{name}: the exception")
         else:
             self.assertEqual(rs.stderr, py.stderr, f"{name}: standard error")
         self.assertEqual(sorted(rs_files), sorted(py_files), f"{name}: the files")
