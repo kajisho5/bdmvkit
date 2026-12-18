@@ -278,6 +278,9 @@ def synthetic_fixtures(fx):
         "cutheader.m2ts": packet(0x1011, (b"\0\0\1\xe0\0\0\x80\x80\x05" + pes_pts(77))[:13], pusi=True,
                                  adaptation=b"\x40") + clip(gops=1),
         "bigpts.m2ts": clip(gops=2, start=(1 << 33) - 9000),
+        # the last picture ending just before the 33-bit clock wraps, and on it
+        "nearwrap.m2ts": clip(gops=1, start=(1 << 33) - 4 * 3003 - 1),
+        "atwrap.m2ts": clip(gops=1, start=(1 << 33) - 4 * 3003),
     }
     b = bytearray(base)
     b[192 * 6 + 4] = 0x46                                    # a picture's packet out of sync
@@ -486,14 +489,62 @@ def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
     yield "program, 30 titles", prog(clips, [T(str(k), "b.m2ts", end=f"title:{k + 1}" if k < 30 else "playall")
                                              for k in range(1, 31)])
     yield "program, a playlist of every range", prog(clips, [{**a, "end": None}, b], playlists=[{"id": "r", "items": [
-        {"title": "1", "first": 2, "last": 2}, {"title": "1", "first": 3, "last": 99}, {"title": "1", "first": 0},
-        {"title": "1", "first": -1, "last": -1}, {"title": "2", "last": 0}]}])
-    yield "program, a playlist item past the chapters", prog(clips, [{**a, "end": None}, b], playlists=[{"id": "r", "items": [
-        {"title": "2", "first": 5}]}])
+        {"title": "1", "first": 2, "last": 2}, {"title": "1", "first": 3, "last": 4}, {"title": "1", "first": 4},
+        {"title": "1", "first": 1, "last": 1}, {"title": "2", "last": 1}, {"title": "2", "first": 1, "last": None}]}])
+    for name, item in (("past the chapters", {"title": "2", "first": 5}),
+                       ("ending past the chapters", {"title": "1", "first": 3, "last": 99}),
+                       ("from chapter 0", {"title": "1", "first": 0}),
+                       ("from chapter -1", {"title": "1", "first": -1, "last": -1}),
+                       ("ending at chapter 0", {"title": "2", "last": 0}),
+                       ("ending before it starts", {"title": "1", "first": 3, "last": 2})):
+        yield f"program, a playlist item {name}", prog(clips, [{**a, "end": None}, b], playlists=[
+            {"id": "r", "items": [{"title": "1"}, item]}])
+    yield "program, a slideshow item past the chapters", prog(clips, [{**a, "hold": True, "end": None}], playlists=[
+        {"id": "s", "items": [{"title": "1", "first": 2, "last": 9}]}])
     yield "program, an override in a pop-up and a menu", prog(clips, [{**a, "popup": True, "popup_buttons": [
         B("x", "title:2", override="stop")]}, b], menus=[menu, extra], playlists=[pl])
     yield "program, empty ids", prog(clips, [T(""), T("2", "b.m2ts", end="title:")])
     yield "program, an empty title's chapter", prog(clips, [T(""), T("2", "b.m2ts", end="chapter::1")])
+    yield "program, an empty title's chapters", prog(clips, [T("", chapters=list(chapters), end="chapter::3"),
+                                                             T("2", "b.m2ts", end="chapter::1")],
+                                                     menus=[{"id": "", "clip": "m.m2ts", "buttons": [
+                                                         B("a", "chapter::2"), B("b", "title:"), B("c", "menu:")]}],
+                                                     playlists=[{"id": "", "items": [{"title": ""}]}],
+                                                     first_play="playlist:")
+    yield "program, a chapter of NaN", prog(clips, [T("1", chapters=[0, float("nan")])])
+    yield "program, a chapter of minus infinity", prog(clips, [T("1", chapters=[0, -1e400])])
+    yield "program, a loop point of NaN", prog(clips, [a, b], menus=[{**menu, "loop_point": float("nan")}, extra],
+                                               playlists=[pl])
+    yield "program, a still time of 65535", prog(clips, [a, b], menus=[menu, {**extra, "still_time": 65535}],
+                                                 playlists=[pl])
+    yield "program, a still time below 0", prog(clips, [a, b], menus=[menu, {**extra, "still_time": -1}],
+                                                playlists=[pl])
+    yield "program, a loop count of 2^32 - 1", prog(clips, [a, b], menus=[menu, {**extra, "loop": (1 << 32) - 1}],
+                                                    playlists=[pl])
+    yield "program, a loop count of 2^32", prog(clips, [a, b], menus=[menu, {**extra, "loop": 1 << 32}],
+                                                playlists=[pl])
+    yield "program, a language in capitals", prog(clips, [T("1", audio=[{"coding": AC3, "lang": "ENG"}],
+                                                            subtitles=[{"lang": "Jpn"}])])
+    yield "program, a language with a digit", prog(clips, [T("1", subtitles=[{"lang": "en1"}])])
+    yield "program, an empty language", prog(clips, [T("1", audio=[{"coding": AC3, "lang": ""}])])
+    yield "program, a menu default of nothing", prog(clips, [a, b], menus=[{**menu, "default": ""}, extra],
+                                                     playlists=[pl])
+    yield "program, a menu default not a button, opened on one", prog(
+        clips, [a, b], menus=[menu, {**extra, "default": "zz"}], playlists=[pl])
+    yield "program, a clip near the clock's wrap", prog({**clips, "w.m2ts": fx / "nearwrap.m2ts"}, [T("1", "w.m2ts")])
+    yield "program, a clip on the clock's wrap", prog({**clips, "w.m2ts": fx / "atwrap.m2ts"}, [T("1", "w.m2ts")])
+    yield "program, a clip whose times wrap", prog({**clips, "w.m2ts": fx / "bigpts.m2ts"}, [T("1", "w.m2ts")])
+    for name, spec_ in (("a title and a menu", dict(titles=[T("1", "m.m2ts")], menus=[
+                             {"id": "x", "clip": "m.m2ts", "buttons": [B("p", "title:1")]}])),
+                        ("three titles", dict(titles=[T("1"), T("2", "b.m2ts"), T("3"), T("4")])),
+                        ("a title and a transition", dict(titles=[T("1"), T("2", "t.m2ts")], menus=[tr],
+                                                           transitions={"wipe": "t.m2ts", "fade": "a.m2ts"}))):
+        yield f"program, the same clip in {name}, moved", Case(["program", "spec.json", "out", "--move"],
+                                                               prog(clips, **spec_).files)
+    yield "program, a clip in place used twice, moved", Case(["program", "spec.json", "o", "--move"], {
+        "spec.json": json.dumps({"titles": [T("1", "o/BDMV/STREAM/00001.m2ts"),
+                                            T("2", "o/BDMV/STREAM/00001.m2ts")]}).encode(),
+        "o/BDMV/STREAM/00001.m2ts": clips["a.m2ts"]})
     yield "program, a language not of three letters", prog(clips, [T("1", audio=[{"coding": AC3, "lang": "en"}],
                                                                      subtitles=[{"lang": "jpnx"}])])
     yield "program, a language not ASCII", prog(clips, [T("1", subtitles=[{"lang": "j\u00e9n"}])])
@@ -530,7 +581,8 @@ def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
             ("a frame rate of none", dict(titles=[T("1", fps=[30, 1])])),
             ("a frame rate of none, as floats", dict(titles=[T("1", fps=[29.97, 1])])),
             ("50 fps on 1080", dict(titles=[T("1", fps=[50, 1])])),
-            ("a video named 2160 (taken as 1080)", dict(titles=[T("1", fps=[25, 1])], video="2160")),
+            ("a video named 2160", dict(titles=[T("1", fps=[25, 1])], video="2160")),
+            ("a video named 1080p", dict(titles=[T("1")], video="1080p")),
             ("a menu's frame rate", dict(titles=[a, b], menus=[{**menu, "fps": [60, 1]}, extra], playlists=[pl])),
             ("a transition's frame rate", dict(titles=[a, b], menus=[menu, extra, tr], playlists=[pl],
                                                transitions={"wipe": "t.m2ts", "fade": "b.m2ts"}, fps=[50, 1])),
@@ -750,6 +802,16 @@ def graphics_cases(fx, sup_names):
     for fill in ("#FFF", "#GG0000", "red", "##ff00ff", "+f+f+f", "-1-1-1", "0x1 2 3", " f_f00"):
         yield sup(f"the fill {fill}", (320, 180), S(1.0, 2.0, fill=fill))
     yield sup("the outline #12", (320, 180), S(1.0, 2.0, outline="#12"))
+    for fill in ("#FFFF0080", "ffff00", "##00ff00", "#aBcDeF"):
+        yield sup(f"the fill {fill}", (320, 180), S(1.0, 2.0, fill=fill))
+    for fill in ("#ffff0", "#ffff000", "#ffff00808", "#\u0661\u0662\u0663\u0664\u0665\u0666", "", "#"):
+        yield sup(f"the fill {fill!r}", (320, 180), S(1.0, 2.0, fill=fill))
+    yield sup("a picture of 255 colours", (320, 180), P(1.0, 2.0, colours=[(k, 0, 0, 255) for k in range(255)]))
+    yield sup("a colour of five values", (320, 180), P(1.0, 2.0, colours=[(1, 2, 3, 4, 900)]))
+    yield sup("a colour below 0", (320, 180), P(1.0, 2.0, colours=[(0, 0, 0, 255), (0, -1, 0, 255)]))
+    yield sup("a frame 65535 wide", (65535, 2), P(1.0, 2.0, x=65471, y=0, h=2, w=64, picture="pic.idx"))
+    yield sup("a frame 0 high", (320, 0), P(1.0, 2.0))
+    yield sup("a picture at y 65536", (320, 180), P(1.0, 2.0, y=65536))
     yield "sup, no cues key", Case(["sup", "spec.json", "out.sup"], {"spec.json": spec(size=[1, 1])})
     yield "sup, a cue without its end", Case(["sup", "spec.json", "out.sup"], {"spec.json": spec(cues=[{"start": 1}])})
     yield "sup, a picture cue without its w", Case(["sup", "spec.json", "out.sup"], {
@@ -814,6 +876,13 @@ def graphics_cases(fx, sup_names):
     yield ig("300 buttons", [Btn(f"b{k}", (k % 30) * 60, (k // 30) * 100, 4, 2, "tiny.rgba") for k in range(300)],
              size=[1920, 1080])
     yield ig("a frame rate of 16", two, frame_rate=16)
+    yield ig("a frame rate of 15", two, frame_rate=15)
+    yield ig("a frame rate of -1", two, frame_rate=-1)
+    yield ig("255 buttons", [Btn(f"b{k}", (k % 30) * 60, (k // 30) * 100, 4, 2, "tiny.rgba") for k in range(255)])
+    yield ig("256 buttons", [Btn(f"b{k}", (k % 30) * 60, (k // 30) * 100, 4, 2, "tiny.rgba") for k in range(256)])
+    yield ig("a frame 65535 wide", [Btn("a", 65000, 0, 4, 2, "tiny.rgba")], size=[65535, 1080])
+    yield ig("a frame 0 high", two, size=[1920, 0])
+    yield ig("numbered from 0", two, button_offset=0)
     yield ig("a frame 70000 wide", [Btn("a", 0, 0)], size=[70000, 1080])
     yield ig("a button at x 66000", [Btn("a", 66000, 0, 4, 2, "tiny.rgba")], size=[70000, 1080])
     yield ig("a missing picture", [Btn("a", 0, 0, selected="no.rgba")])
@@ -925,7 +994,7 @@ def ffmpeg_cases(fx, names):
     clips = {"a.m2ts": fx / "two.m2ts", "b.m2ts": fx / "i30.m2ts", "m.m2ts": fx / "menu.m2ts",
              "n.m2ts": fx / "menu.m2ts", "t.m2ts": fx / "silent.m2ts", "d.m2ts": fx / "dts.m2ts"}
     for name, case in program_cases(fx, clips):
-        if "refuses" not in name:
+        if "refuses" not in name and "wrap" not in name:       # (those are of synthetic clips)
             yield f"{name} (ffmpeg)", case
     ac3 = {"coding": AC3}
     yield "program, real pop-up, subtitles, 32 tracks, LPCM", prog(

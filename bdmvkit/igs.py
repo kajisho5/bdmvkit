@@ -28,6 +28,11 @@ from .formats import CODING_IG, HEIGHT, IG_PID, PMT_PID, WIDTH
 
 ICS, PDS, ODS, END = 0x18, 0x14, 0x15, 0x80
 NO_OBJECT = 0xFFFF
+# A page's buttons: each is a button overlap group of its own here, and a
+# page counts its groups in number_of_BOGs, an 8-bit field (US 8,849,094 B2,
+# FIG. 26: "the field number_of_BOGs has an 8-bit data length and indicates
+# the number of BOGs used in this page")
+MAX_BUTTONS = 255
 DIRECTIONS = ("up", "down", "left", "right")
 
 
@@ -139,7 +144,13 @@ def ig_stream(buttons, frame_rate, default=None, popup=False, button_offset=0,
     ids = [b.id for b in buttons]
     if len(set(ids)) != len(ids):
         raise BdmvError("button ids must be unique")
+    if len(buttons) > MAX_BUTTONS:
+        raise BdmvError(f"a menu has {len(buttons)} buttons; a menu page holds at most {MAX_BUTTONS}")
     width, height = size
+    if not (1 <= width <= 0xFFFF and 1 <= height <= 0xFFFF):
+        raise BdmvError(f"a menu frame of {width} x {height}: each side is 1 to 65535 pixels")
+    if not 0 <= frame_rate <= 15:
+        raise BdmvError(f"frame rate code {frame_rate}: a code is 0 to 15")
     for b in buttons:
         if b.x < 0 or b.y < 0 or b.x + b.w > width or b.y + b.h > height:
             raise BdmvError(f"button {b.id!r} is not inside the {width} x {height} frame")
@@ -152,6 +163,8 @@ def ig_stream(buttons, frame_rate, default=None, popup=False, button_offset=0,
                 raise BdmvError(f"button {b.id!r}: nav {d} -> {to!r}")
     if default is not None and default not in ids:
         raise BdmvError(f"no button {default!r}")
+    if button_offset < 0:
+        raise BdmvError(f"a button offset of {button_offset}: the number keys start at 1")
     if button_offset + len(buttons) > 9999:
         raise BdmvError("button numbers go up to 9999")
     nav = auto_nav(buttons)

@@ -21,6 +21,8 @@ so that ffmpeg, which starts every input at 0, keeps the cue times.
 import re
 import struct
 
+from .errors import BdmvError
+
 
 PCS, WDS, PDS, ODS, END = 0x16, 0x17, 0x14, 0x15, 0x80
 EPOCH_START, NORMAL = 0x80, 0x00
@@ -33,9 +35,15 @@ _STEP = bytes(min(STEPS - 1, v * STEPS // 256) for v in range(256))
 _VISIBLE = bytes(1 if a >= 16 else 0 for a in range(256))
 
 
+_HEX = re.compile(r"[0-9A-Fa-f]{6}(?:[0-9A-Fa-f]{2})?")
+
+
 def _rgb(value):
-    """'#RRGGBB' -> (r, g, b)."""
+    """'#RRGGBB' -> (r, g, b); '#RRGGBBAA' is taken too, its opacity left
+    out (the palette makes its own)."""
     s = value.lstrip("#")
+    if not _HEX.fullmatch(s):
+        raise BdmvError(f"{value!r} is not a colour (#RRGGBB)")
     return int(s[0:2], 16), int(s[2:4], 16), int(s[4:6], 16)
 
 
@@ -65,6 +73,12 @@ def palette(fill, outline):
 def picture_palette(colours):
     """Entries for a picture's own colours [(r, g, b, a)]: index k for the
     k-th (0 transparent)."""
+    if len(colours) > 255:
+        raise BdmvError(f"a picture has {len(colours)} colours; a PGS palette holds 255")
+    for k, c in enumerate(colours, 1):
+        if len(c) < 4 or not all(0 <= v <= 255 for v in c[:4]):
+            raise BdmvError(f"colour {k} of a picture: a colour is four values (red, green, blue, "
+                            "opacity) from 0 to 255")
     return [(0, 16, 128, 128, 0)] + [(k, *_ycrcb(c[:3]), c[3])
                                      for k, c in enumerate(colours, 1)]
 
@@ -78,6 +92,8 @@ def indexed(rgba, W, H):
     """RGBA (white text, black outline) -> (index bytes, w, h, x, y) cropped
     to what is visible, or None for an empty picture. Runs at C speed: the
     two steps are combined as big integers (no byte overflows into the next)."""
+    if W < 1:
+        raise BdmvError(f"a subtitle frame cannot be {W} pixels wide")
     alpha = rgba[3::4]
     vis = alpha.translate(_VISIBLE)
     first, last = vis.find(1), vis.rfind(1)
@@ -203,6 +219,14 @@ def write_sup(path, pictures, size, forced=False):
     """pictures: [(start s, end s, pic or None, palette entries)]; `forced`:
     every picture is shown even with subtitles off (a stream of forced
     subtitles)."""
+    W, H = size
+    if not (1 <= W <= 0xFFFF and 1 <= H <= 0xFFFF):
+        raise BdmvError(f"a subtitle frame of {W} x {H}: each side is 1 to 65535 pixels")
+    for _, _, pic, _ in pictures:
+        if pic is not None and not all(0 <= v <= 0xFFFF for v in pic[1:5]):
+            _, w, h, x, y = pic
+            raise BdmvError(f"a subtitle picture of {w} x {h} at {x}, {y}: a PGS stream places "
+                            "pictures of 0 to 65535 pixels at 0 to 65535")
     data = clear_set(0, size, 0, None)
     n = 1
     for start, end, pic, entries in pictures:

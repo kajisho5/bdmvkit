@@ -303,9 +303,9 @@ pub struct Navigation<'a> {
 
 fn key_of(kind: &str, ident: &Ident) -> String {
     match ident {
-        Ident::Str(s) if !s.is_empty() => format!("{kind}:{s}"),
-        Ident::Int(i) if *i != 0 => format!("{kind}:{i}"),
-        _ => kind.to_string(),
+        Ident::Str(s) => format!("{kind}:{s}"),
+        Ident::Int(i) => format!("{kind}:{i}"),
+        Ident::None => kind.to_string(),
     }
 }
 
@@ -415,7 +415,10 @@ impl<'a> Navigation<'a> {
                 return Ok(vec![move_(ENTRY_REG, k)?, jump_title(self.number_or_key_error(&format!("menu:{ident_s}"))?)?]);
             }
         }
-        let key = if ident_s.is_empty() { kind.clone() } else { format!("{kind}:{ident_s}") };
+        let key = match &ident {
+            Some(i) => format!("{kind}:{i}"),
+            None => kind.clone(),
+        };
         Ok(match self.number(&key) {
             Some(n) => vec![jump_title(n)?],
             None => vec![],
@@ -693,10 +696,32 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     for d in DIRS {
         makedirs(&join(out_dir, d))?;
     }
+    let stream = |name: &str| join(&join(&join(out_dir, "BDMV"), "STREAM"), &format!("{name}.m2ts"));
+    // a clip used more than once is copied for all but its last use (moved
+    // then, with `move_clips`), and not moved at all when one use is in place
+    let mut transition_names: Vec<String> = p.link_transitions().into_iter().filter_map(|k| k.0).collect();
+    transition_names.sort();
+    transition_names.dedup();
+    let mut sources: Vec<String> = p.titles.iter().map(|t| abspath(&t.clip)).collect();
+    sources.extend(p.menus.iter().map(|m| abspath(&m.clip)));
+    for key in &transition_names {
+        sources.push(abspath(&p.transitions.iter().find(|(n, _)| n == key).unwrap().1));
+    }
+    let in_place: Vec<String> = (1..=sources.len()).map(|k| abspath(&stream(&format!("{k:05}")))).collect();
+    let uses = std::cell::RefCell::new(sources);
     let place = |src: &str, name: &str| -> Result<String> {
-        let dest = join(&join(&join(out_dir, "BDMV"), "STREAM"), &format!("{name}.m2ts"));
-        if abspath(src) != abspath(&dest) {
-            if move_clips { move_file(src, &dest)? } else { copyfile(src, &dest)? }
+        let dest = stream(name);
+        let full = abspath(src);
+        let mut uses = uses.borrow_mut();
+        let k = uses.iter().position(|s| *s == full).unwrap();
+        uses.remove(k);
+        let last_use = !uses.contains(&full);
+        if full != abspath(&dest) {
+            if move_clips && last_use && !in_place.contains(&full) {
+                move_file(src, &dest)?
+            } else {
+                copyfile(src, &dest)?
+            }
         }
         Ok(dest)
     };
@@ -733,6 +758,17 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
             if let Arg::Int(c) = c {
                 if c > chapters[k] as i64 {
                     return bdmv(format!("{}: title {} has fewer chapters", repr_str(&a), repr_str(&tid)));
+                }
+            }
+        }
+    }
+    for pl in &p.playlists {
+        for it in &pl.items {
+            let n = chapters[p.titles.iter().position(|t| t.id == it.title).unwrap()] as i64;
+            for (place, c) in [("start", Some(it.first)), ("end", it.last)] {
+                if let Some(c) = c.filter(|c| *c > n) {
+                    return bdmv(format!("playlist {}: title {} has {n} chapter(s), so an item cannot {place} at \
+                                         chapter {c}", repr_str(&pl.id), repr_str(&it.title)));
                 }
             }
         }

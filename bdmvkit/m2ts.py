@@ -7,6 +7,8 @@ import re
 from .errors import BdmvError
 from .formats import PMT_PID, VIDEO_PID
 
+PTS_WRAP = 1 << 33              # a PTS is 33 bits of a 90 kHz clock
+
 
 @dataclasses.dataclass
 class ClipScan:
@@ -75,6 +77,10 @@ def scan_m2ts(path, video_pid=VIDEO_PID):
         entries[-1][2] = (spn - entries[-1][1]) * 192
     ordered = sorted(pts_all)
     step = ordered[1] - ordered[0] if len(ordered) > 1 else 3003
+    if ordered[-1] - ordered[0] >= PTS_WRAP // 2 or ordered[-1] + step >= PTS_WRAP:
+        # (the times went past 2^33 and started again from 0 within the clip)
+        raise BdmvError(f"{path}: its picture times wrap around the 90 kHz clock (2^33); "
+                        "the clip information cannot hold them")
     return ClipScan(spn, ordered[0], ordered[-1] + step, pcr_pid or video_pid,
                     [tuple(e) for e in entries])
 

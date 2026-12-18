@@ -28,7 +28,9 @@ writes, byte for byte. 0.4 adds pop-up menus over a playing title, 0.5
 menus with motion or music, 0.6 button streams for 720p menus, 0.7 DTS-HD
 sound tracks, 0.8 bit-rate plans for proceedings discs, 0.9 menus with a
 video or music that play once and hold their last picture, 0.10 tracks of
-forced subtitles, 0.11 titles with up to 32 sound tracks.
+forced subtitles, 0.11 titles with up to 32 sound tracks. 0.11.1 stops on
+bad input with a `BdmvError` that says what is wrong, where 0.11 failed with
+a raw Python error (what is refused: below).
 
 ## Why
 
@@ -264,6 +266,31 @@ How the disc is laid out:
   still, with its buttons as an Interactive Graphics stream in its clip.
   The menus are encoded when the disc is written (ffmpeg).
 
+What bdmvkit refuses (a `BdmvError`, and nothing written), beyond the
+checks the sections above name:
+
+* a menu page of more than 255 buttons: each button is a button overlap
+  group of its own, and a page counts them in `number_of_BOGs`, an 8-bit
+  field (US 8,849,094 B2, FIG. 26);
+* numbers past the width of their fields: a still time over 65535 s, a loop
+  count below 0 or over 4294967295, a frame wider or higher than 65535
+  pixels (or of no width), a subtitle picture placed past 65535, a frame
+  rate code over 15, a button offset below 0;
+* colours: a fill or outline that is not `#RRGGBB` (`#RRGGBBAA` is taken,
+  its opacity left out), a picture's colour of fewer than four values or
+  of values outside 0 to 255, more than 255 colours in a picture;
+* a chapter time or loop point that is infinite or not a number;
+* a playlist item whose chapters are not a range of the title's (from
+  chapter 1 to the title's last);
+* a language that is not three ASCII letters (ISO 639-2);
+* a menu's default that is not one of its buttons;
+* a program's `video` other than "1080" and "720";
+* a clip whose picture times wrap around the 33-bit, 90 kHz clock.
+
+A clip that several titles, menus or transitions use is copied for each but
+the last, so `write_program(..., move=True)` moves it once; an empty title
+id works in every action (`chapter::2`).
+
 To make a disc image of the folder, use
 [udfkit](https://github.com/kajisho5/udfkit) (UDF 2.50):
 `udfkit bluray out disc.iso --label MY_DISC`.
@@ -297,7 +324,9 @@ The tests encode real clips, write a disc, and read it back with
   gets the navigation files 0.8.0 wrote, byte for byte;
 * that a pop-up menu opens over a playing title with the Pop-up Menu key and
   its buttons start another title or a chapter;
-* the commands every kind of action, title, playlist and menu turns into.
+* the commands every kind of action, title, playlist and menu turns into;
+* that bad input stops with a `BdmvError` saying what is wrong
+  (`tests/test_errors.py`).
 
 The files' fixed bytes are checked as well.
 
@@ -337,7 +366,7 @@ PID TYPE [PID TYPE ...] [--chunk BYTES]`, `program SPEC.json OUT
 `OUT/BDMV`), `sup SPEC.json OUT` (a subtitle track from cues of RGBA
 frames or index pictures), `readsup FILE.sup` (a track read back) and `ig
 SPEC.json OUT` (a menu's buttons from RGBA pictures).
-`tests/test_rust_parity.py` runs both on the same inputs, 583 command
+`tests/test_rust_parity.py` runs both on the same inputs, 662 command
 lines (clips made byte by byte, broken ones among them, and clips encoded
 by bdmvkit with ffmpeg: 1080p and 1080i, AC-3, LPCM and DTS, 32 sound
 tracks, subtitles, a menu and a pop-up menu; programs with titles,
