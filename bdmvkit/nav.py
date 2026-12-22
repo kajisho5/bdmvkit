@@ -12,6 +12,7 @@ numbers below.
 """
 
 import dataclasses
+import math
 import os
 import shutil
 
@@ -21,7 +22,7 @@ from .formats import AUDIO_PID, CODING_AC3, DTS_CODINGS, video_codes
 from .hdmv import (add, goto, if_at_least, if_equal, if_not_equal, index_bdmv, jump_object,
                    jump_title, jump_title_reg, move, movie_objects, play_pl, play_pl_mark, resume,
                    rnd, set_button, set_streams, set_subtitles)
-from .m2ts import scan_m2ts, set_stream_types, stream_pids
+from .m2ts import fill_last_unit, missing_packets, scan_m2ts, set_stream_types, stream_pids
 from .playlist import mpls
 from .program import parse_action, transition_key
 from .uops import mask
@@ -76,6 +77,8 @@ class Piece:
     still: object = 0     # 2: hold the last picture (a still menu); (1, s): for s seconds
     uo: int = 0           # UO mask: the remote keys it does not allow (uops.mask)
     angles: list = dataclasses.field(default_factory=list)   # clip names of angles 2, 3 ...
+    tail: object = None   # the Piece played after it (with_tail)
+    marked: bool = True   # its chapters are marks of the playlist (a tail's are not)
 
     def item(self, first=1, last=None):
         """PlayItem covering chapters first..last (1-based, inclusive)."""
@@ -313,8 +316,35 @@ def parts_items(parts):
         if piece.hold:
             item = item[:8] + (2,) + item[9:]
         items.append(item)
-        marks += [(k, m) for m in piece.marks if item[1] <= m < item[2]]
+        marks += [(k, m) for m in piece.marks if piece.marked and item[1] <= m < item[2]]
     return items, marks
+
+
+def with_tail(parts, end):
+    """`parts` with the last title's tail after it, when what plays goes on
+    to a menu or a stop (`end`, its end action) and not to another title, and
+    when it plays that title to its end (not a slideshow, which is held)."""
+    piece, _, last = parts[-1]
+    if not piece.tail or piece.hold or parse_action(end or "stop")[0] in PLAYS or \
+            (last and last < len(piece.marks)):
+        return parts
+    return parts + [(piece.tail, 1, None)]
+
+
+def tailed(program):
+    """The ids of the titles whose tail the disc plays (with_tail), so the
+    ones worth giving one, in the disc's order; the clips need not exist yet."""
+    p = program
+    out = {t.id for t in p.titles if parse_action(t.end or "stop")[0] not in PLAYS}
+    if p.uses_playall and parse_action(p.titles[-1].end or "stop")[0] not in PLAYS:
+        out.add(p.titles[-1].id)
+    for x in p.playlists:
+        if x.order == "sequential" and parse_action(x.end or "stop")[0] not in PLAYS:
+            t = p.title(x.items[-1].title)
+            # (a chapter starts at 0 whether it is listed or not: chapter_marks)
+            if (x.items[-1].last or math.inf) > len({c for c in t.chapters if c > 0}):
+                out.add(t.id)
+    return [t.id for t in p.titles if t.id in out and not t.hold]
 
 
 def _codes(fps, program):
@@ -335,9 +365,13 @@ def write_program(program, out_dir, move=True):
         os.makedirs(os.path.join(out_dir, d), exist_ok=True)
     # a clip used more than once is copied for all but its last use (moved
     # then, with `move`), and not moved at all when one use is in place
+    tails = {}                    # (clip, its streams): the first title with it
+    for t in p.titles:
+        if t.tail:
+            tails.setdefault(_tail_key(t, p), t)
     sources = [t.clip for t in p.titles] + [m.clip for m in p.menus] + \
         [p.transitions[key] for key in sorted({key[0] for key in p.link_transitions})] + \
-        [a for t in p.titles for a in t.angles]
+        [a for t in p.titles for a in t.angles] + [t.tail for t in tails.values()]
     uses = {}
     for src in sources:
         uses[os.path.abspath(src)] = uses.get(os.path.abspath(src), 0) + 1
@@ -353,12 +387,18 @@ def write_program(program, out_dir, move=True):
                 shutil.move(src, dest)
             else:
                 shutil.copyfile(src, dest)
+        fill_last_unit(dest)
         return dest
+
+    def scanned(src):
+        """The clip's scan, with the null packets clip() fills its last unit with."""
+        scan = scan_m2ts(src)
+        return dataclasses.replace(scan, packets=scan.packets + missing_packets(scan.packets))
 
     pieces, chapters, spans = {}, [], {}
     for n, t in enumerate(p.titles, 1):
         name = f"{n:05d}"
-        scan = scan_m2ts(t.clip)
+        scan = scanned(t.clip)
         spans[t.id] = (scan.first_pts, scan.end_pts)
         video_format, frame_rate = _codes(t.fps, p)
         audio = [(a.coding, a.channels, a.lang, a.rate) for a in t.audio]
@@ -388,7 +428,7 @@ def write_program(program, out_dir, move=True):
     loops = {}
     for k, m in enumerate(p.menus, len(p.titles) + 1):
         name = f"{k:05d}"
-        scan = scan_m2ts(m.clip)
+        scan = scanned(m.clip)
         video_format, frame_rate = _codes(m.fps or fps, p)
         audio = [(CODING_AC3, 2, "und")] if m.music else []
         marks = [scan.first_pts // 2]
@@ -407,7 +447,7 @@ def write_program(program, out_dir, move=True):
     first = len(p.titles) + len(p.menus) + 1
     for k, key in enumerate(sorted({key[0] for key in p.link_transitions}), first):
         name = f"{k:05d}"
-        scan = scan_m2ts(p.transitions[key])
+        scan = scanned(p.transitions[key])
         video_format, frame_rate = _codes(fps, p)
         audio = [(CODING_AC3, 2, "und")]
         pieces[key] = Piece(name, video_format, frame_rate, audio, [], [scan.first_pts // 2],
@@ -426,7 +466,7 @@ def write_program(program, out_dir, move=True):
         for n, src in enumerate(t.angles, 2):
             name = f"{k:05d}"
             k += 1
-            scan = scan_m2ts(src)
+            scan = scanned(src)
             if (scan.first_pts, scan.end_pts) != (first_pts, end_pts):
                 raise BdmvError(f"title {t.id!r}: angle {n} ({src}) has pictures from "
                                 f"{scan.first_pts / 90000:.3f} s to {scan.end_pts / 90000:.3f} s, "
@@ -440,9 +480,32 @@ def write_program(program, out_dir, move=True):
             else:
                 clip(src, name)
             piece.angles.append(name)
+    # the tails' clips, after the angles: one for all the titles that share it
+    names = {}
+    for key, t in tails.items():
+        name = names[key] = f"{k:05d}"
+        k += 1
+        scan = scanned(t.tail)
+        spans[key] = (scan.first_pts, scan.end_pts)
+        video_format, frame_rate = _codes(t.fps, p)
+        _write(out_dir, os.path.join("CLIPINF", f"{name}.clpi"),
+               clpi(scan, video_format, frame_rate, list(key[2])))
+        types = audio_stream_types(t, t.tail, _tail_audio(t))
+        if types:
+            set_stream_types(clip(t.tail, name), types)
+        else:
+            clip(t.tail, name)
+    for t in p.titles:
+        if t.tail:
+            key, piece = _tail_key(t, p), pieces[t.id]
+            piece.tail = Piece(names[key], piece.video_format, piece.frame_rate, list(key[2]), [],
+                               [spans[key][0] // 2], spans[key][1] // 2, uo=piece.uo, marked=False)
     nav = Navigation(p)
-    for n, (kind, ident, _) in enumerate(nav.titles, 1):
-        items, marks = parts_items(_parts(p, nav, kind, ident, pieces))
+    for n, (kind, ident, end) in enumerate(nav.titles, 1):
+        parts = _parts(p, nav, kind, ident, pieces)
+        if kind in PLAYS and (kind != "playlist" or p.playlist(ident).order == "sequential"):
+            parts = with_tail(parts, end)
+        items, marks = parts_items(parts)
         # a title's or a menu's keys are off for its whole playlist; in a
         # playlist or play all, each item keeps its own title's
         whole = pieces[ident if kind == "title" else f"menu:{ident}"].uo \
@@ -463,9 +526,19 @@ def write_program(program, out_dir, move=True):
             "chapters": chapters}
 
 
-def audio_stream_types(title, clip=None):
-    """{PID: stream type} the title's clip (or `clip`, one of its angles')
-    needs changed so that its sound
+def _tail_audio(title):
+    return title.audio if title.tail_audio is None else title.tail_audio
+
+
+def _tail_key(title, program):
+    """What makes two titles' tails the same clip on the disc."""
+    return (os.path.abspath(title.tail), _codes(title.fps, program),
+            tuple((a.coding, a.channels, a.lang, a.rate) for a in _tail_audio(title)))
+
+
+def audio_stream_types(title, clip=None, audio=None):
+    """{PID: stream type} the title's clip (or `clip`, one of its angles' or
+    its tail with the tracks `audio`) needs changed so that its sound
     tracks are marked as the title declares them. ffmpeg marks DTS by its
     channels (0x85 above 6, else 0x82), not by the extensions it carries, so
     a DTS track takes the declared DTS, DTS-HD or DTS-HD Master Audio type; a
@@ -473,7 +546,7 @@ def audio_stream_types(title, clip=None):
     clip = clip or title.clip
     have = stream_pids(clip)
     out = {}
-    for k, a in enumerate(title.audio):
+    for k, a in enumerate(title.audio if audio is None else audio):
         got = have.get(AUDIO_PID + k)
         if got is None or got == a.coding:
             continue

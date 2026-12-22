@@ -32,8 +32,10 @@ except Exception:  # pragma: no cover
     LIBBLURAY = None
 
 # The navigation files (BDMV less its STREAM folder) bdmvkit 0.8.0 writes for
-# sample_disc(); recorded with 0.8.0's code (git 3686b6f).
-DIGEST_0_8_0 = "f7adab7108736a539f03a7ad6206bfc1594e23109e3754eb5390512157c63715"
+# sample_disc() with clips of 5024 packets; recorded with 0.8.0's code (git
+# 3686b6f). Since 0.13 a clip of 5000 is filled to 5024, 157 whole aligned
+# units, and the clip information counts them.
+DIGEST_0_8_0 = "c40021311798183309a044c443feca5cd18c11413d3a38a776f973af34d64764"
 
 # a clip as the navigation sees it, the same for every clip: 10 s, a key
 # frame every second

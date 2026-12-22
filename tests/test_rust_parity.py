@@ -383,10 +383,13 @@ def synthetic_cases(fx, names):
 AC3, LPCM, DTS, DTSHD, DTSHD_MA = 0x81, 0x80, 0x82, 0x85, 0x86
 
 
-def prog(clips, titles, **spec):
+def prog(clips, titles, length=None, **spec):
     """A `program` case: the Program as spec.json, its clips copied into the
-    run's folder, written into out/."""
+    run's folder, written into out/. length: x.m2ts is a small clip with so
+    many packets at its end."""
     files = {name: path for name, path in clips.items()}
+    if length is not None:
+        files["x.m2ts"] = clip(gops=1) + more(n=length)
     files["spec.json"] = json.dumps({"titles": titles, **spec}).encode()
     return Case(["program", "spec.json", "out"], files)
 
@@ -502,6 +505,44 @@ def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
     yield "program, angles of DTS retyped, moved", Case(["program", "spec.json", "out", "--move"], prog(
         more, [T("1", "d.m2ts", audio=[{"coding": DTSHD}], angles=["d2.m2ts", "d.m2ts"])]).files)
     yield "program, 255 angles", prog(more, [T("1", "b.m2ts", angles=["b.m2ts"] * 254, chapters=[0])])
+    # tails: a clip after the title where a menu or a stop follows, its clip
+    # after the angles', one for the titles that share it
+    more = {**more, "z.m2ts": clips["b.m2ts"], "y.m2ts": clips["t.m2ts"]}
+    end = {"tail": "z.m2ts"}
+    yield "program, a tail", prog(more, [T("1", **end), T("2", "b.m2ts", end="stop", prohibit=["next"], **end)])
+    yield "program, a tail, moved", Case(["program", "spec.json", "out", "--move"], prog(more, [
+        T("1", **end), T("2", "b.m2ts", end="title:1", tail="y.m2ts")]).files)
+    yield "program, tails in a disc of everything", prog(more, [
+        {**a, **end, "angles": ["a2.m2ts"]}, {**b, **end, "end": "lastmenu"}], menus=[menu, extra, tr],
+        playlists=[pl, {"id": "q", "items": [{"title": "1"}, {"title": "2"}], "end": "menu:main"},
+                   {"id": "cut", "items": [{"title": "1", "last": 2}]},
+                   {"id": "whole", "items": [{"title": "1", "first": 2, "last": 4}], "end": "stop"},
+                   {"id": "on", "items": [{"title": "2"}], "end": "title:1"},
+                   {"id": "any", "items": [{"title": "1"}, {"title": "2"}], "order": "shuffle"}],
+        transitions={"wipe": "t.m2ts", "fade": "b.m2ts"})
+    yield "program, a tail played by a playlist alone", prog(more, [
+        {**a, "end": "title:2", **end}, {**b, "end": "title:1", **end}],
+        playlists=[{"id": "p", "items": [{"title": "2"}, {"title": "1", "last": 4}]}])
+    yield "program, a tail played by play all alone", prog(more, [
+        {**a, "end": "title:2", **end}, T("2", "b.m2ts", **end), T("3", "b.m2ts", end="playall", **end)])
+    yield "program, a tail's own sound tracks", prog(more, [
+        T("1", audio=[{"coding": LPCM, "lang": "eng"}], tail="d.m2ts", tail_audio=[{"coding": DTSHD, "lang": "eng"}]),
+        T("2", audio=[ac3], tail="d.m2ts", tail_audio=[{"coding": DTS, "lang": "jpn"}]), T("3", tail="d.m2ts")])
+    yield "program, a tail's own sound tracks, moved", Case(["program", "spec.json", "out", "--move"], prog(more, [
+        T("1", audio=[ac3], tail="d.m2ts", tail_audio=[{"coding": DTSHD}]),
+        T("2", audio=[ac3], tail="d.m2ts", tail_audio=[{"coding": DTS}])]).files)
+    yield "program, a tail with fewer sound tracks", prog(more, [T("1", audio=[ac3, ac3], tail_audio=[ac3], **end)])
+    yield "program, a tail of another sound", prog(more, [T("1", audio=[ac3, ac3], **end)])
+    yield "program, no tail", prog(more, [T("1", tail=""), T("2", tail=None, tail_audio=[ac3])])
+    yield "program, a tail that is a title", prog(more, [T("1", tail="b.m2ts"), T("2", "b.m2ts", tail="b.m2ts")])
+    yield "program, a slideshow with a tail", prog(more, [{**a, "hold": True, **end, "end": None}, {**b, **end}],
+                                                   playlists=[{"id": "p", "items": [{"title": "2"}, {"title": "1"}]}])
+    yield "program, a tail missing", prog(more, [T("1", tail="nothing.m2ts")])
+    yield "program, tails at two frame rates", prog(more, [T("1", **end), T("2", fps=[30000, 1001], **end)])
+    yield "program, a tail at no frame rate", prog(more, [T("1", fps=[31, 1], **end)])
+    # a clip of every length: filled to whole aligned units (32 packets)
+    for n in range(33):
+        yield f"program, a clip of {n} packets more", prog({}, [T("1", "x.m2ts", chapters=[0])], length=n)
     yield "program, LPCM at 192 kHz", prog(clips, [T("1", audio=[ac3, {"coding": LPCM, "rate": 192000}])])
     yield "program, more tracks declared than the clip has", prog(clips, [T("1", "b.m2ts", audio=[
         ac3, {"coding": LPCM}] + [ac3] * 3)])

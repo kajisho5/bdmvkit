@@ -4,9 +4,10 @@
 //! place (bdmvkit/m2ts.py).
 
 use std::fs::OpenOptions;
-use std::io::{Seek, SeekFrom, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::errors::{bdmv, index_error, open, os_error, read_up_to, uncaught, Result};
+use crate::formats::{NULL_PID, TS_RATE, UNIT_PACKETS};
 
 pub const VIDEO_PID: i64 = 0x1011;
 pub const PMT_PID: i64 = 0x0100;
@@ -156,6 +157,45 @@ pub fn scan_m2ts(path: &str, video_pid: i64) -> Result<ClipScan> {
         },
         entries,
     })
+}
+
+/// m2ts.null_packets: `n` source packets with nothing in them (PID 0x1FFF),
+/// each arriving one packet's time (at TS_RATE, on the 27 MHz clock; 30
+/// bits) after the one before, the first after a packet that arrived at
+/// `arrival`.
+pub fn null_packets(n: i64, arrival: i64) -> Vec<u8> {
+    let step = 188 * 27_000_000 / TS_RATE;
+    let mut out = Vec::with_capacity(192 * n as usize);
+    for k in 1..=n {
+        out.extend_from_slice(&(((arrival + k * step) & 0x3FFF_FFFF) as u32).to_be_bytes());
+        out.extend_from_slice(&[0x47, (NULL_PID >> 8) as u8, (NULL_PID & 0xFF) as u8, 0x10]);
+        out.resize(out.len() + 184, 0xFF);
+    }
+    out
+}
+
+/// m2ts.missing_packets: how many source packets a clip of `packets` lacks
+/// for its last aligned unit to be whole.
+pub fn missing_packets(packets: i64) -> i64 {
+    (-packets).rem_euclid(UNIT_PACKETS)
+}
+
+/// m2ts.fill_last_unit: fill the last aligned unit of a clip with null
+/// packets, in place, and return how many it took (written at the place the
+/// file ended, not appended: two writers of one file leave the same bytes).
+pub fn fill_last_unit(path: &str) -> Result<i64> {
+    let size = std::fs::metadata(path).map_err(|e| os_error(&e, path))?.len();
+    let n = if size % 192 != 0 { 0 } else { missing_packets((size / 192) as i64) };
+    if n > 0 {
+        let mut f = OpenOptions::new().read(true).write(true).open(path).map_err(|e| os_error(&e, path))?;
+        let mut stamp = [0u8; 4];
+        f.seek(SeekFrom::Start(size - 192)).map_err(|e| os_error(&e, path))?;
+        f.read_exact(&mut stamp).map_err(|e| os_error(&e, path))?;
+        f.seek(SeekFrom::Start(size)).map_err(|e| os_error(&e, path))?;
+        f.write_all(&null_packets(n, (u32::from_be_bytes(stamp) & 0x3FFF_FFFF) as i64))
+            .map_err(|e| os_error(&e, path))?;
+    }
+    Ok(n)
 }
 
 /// A program map table section: its bytes and the file offset of each.

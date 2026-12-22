@@ -6,6 +6,9 @@ use crate::py::Num;
 
 pub const VERSION: &[u8] = b"0200";
 pub const TS_RATE: i64 = 48_000_000 / 8;
+/// an aligned unit: 32 source packets of 192 bytes (three sectors)
+pub const UNIT_PACKETS: i64 = 32;
+pub const NULL_PID: i64 = 0x1FFF;
 /// primary video limit
 pub const MAX_VIDEO_BPS: i64 = 40_000_000;
 

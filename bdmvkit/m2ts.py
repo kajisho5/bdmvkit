@@ -2,10 +2,11 @@
 and the span of its pictures, for the clip information and chapter marks."""
 
 import dataclasses
+import os
 import re
 
 from .errors import BdmvError
-from .formats import PMT_PID, VIDEO_PID
+from .formats import NULL_PID, PMT_PID, TS_RATE, UNIT_PACKETS, VIDEO_PID
 
 PTS_WRAP = 1 << 33              # a PTS is 33 bits of a 90 kHz clock
 
@@ -83,6 +84,40 @@ def scan_m2ts(path, video_pid=VIDEO_PID):
                         "the clip information cannot hold them")
     return ClipScan(spn, ordered[0], ordered[-1] + step, pcr_pid or video_pid,
                     [tuple(e) for e in entries])
+
+
+def null_packets(n, arrival):
+    """`n` source packets with nothing in them (PID 0x1FFF), each arriving
+    one packet's time (at TS_RATE, on the 27 MHz clock; 30 bits) after the
+    one before, the first after a packet that arrived at `arrival`."""
+    step = round(188 * 27_000_000 / TS_RATE)
+    return b"".join(((arrival + k * step) & 0x3FFFFFFF).to_bytes(4, "big") +
+                    bytes([0x47, NULL_PID >> 8, NULL_PID & 0xFF, 0x10]) + b"\xff" * 184
+                    for k in range(1, n + 1))
+
+
+def missing_packets(packets):
+    """How many source packets a clip of `packets` lacks for its last aligned
+    unit to be whole."""
+    return -packets % UNIT_PACKETS
+
+
+def fill_last_unit(path):
+    """Fill the last aligned unit of the clip `path` with null packets, in
+    place, and return how many it took. A clip on a disc is a whole number
+    of aligned units (32 source packets, 6144 bytes: three sectors), and a
+    player reads it by the unit; ffmpeg stops at the last packet, wherever
+    that is. (Written at the place the file ended, not appended: two writers
+    of one file, a hard link in two builds, leave the same bytes.)"""
+    size = os.path.getsize(path)
+    n = 0 if size % 192 else missing_packets(size // 192)
+    if n:
+        with open(path, "r+b") as f:
+            f.seek(size - 192)
+            arrival = int.from_bytes(f.read(4), "big") & 0x3FFFFFFF
+            f.seek(size)
+            f.write(null_packets(n, arrival))
+    return n
 
 
 def _pmt_sections(packets, pmt_pid=PMT_PID):

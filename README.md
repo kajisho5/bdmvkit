@@ -18,7 +18,7 @@ only to encode.
 
 日本語の説明は [README.ja.md](README.ja.md) にあります。
 
-**Status: 0.12.** Titles with chapters, sound and subtitle tracks;
+**Status: 0.13.** Titles with chapters, sound and subtitle tracks;
 playlists (in order, at random or shuffled) and play all; menus whose
 buttons start titles, chapters, playlists and other menus, switch sound and
 subtitle tracks, or open a menu on a chosen button; loop counts, end-action
@@ -36,7 +36,9 @@ ever; 0.11.3 refuses a `disc.json` value of the wrong JSON type with a
 `BdmvError` that names it, and a title there may name its track of forced
 subtitles (`"forced_subtitle"`). 0.12 adds titles with angles: other
 views of the same scene, switched with the remote's Angle key (with a
-break, not seamlessly: see below).
+break, not seamlessly: see below). 0.13 ends every clip on the disc on a
+whole aligned unit, as the format asks, and adds a title's tail: a clip
+played after it where a menu or a stop follows (both below).
 
 ## Why
 
@@ -117,6 +119,19 @@ In `disc.json`, a title's `"angles": ["left.m2ts", "right.m2ts"]`. A
 playlist or play all that plays the title plays its angles too. A title
 with angles cannot have a pop-up menu (its buttons would be in angle 1's
 clip alone).
+
+A title of a `Program` (what `bdmvkit.nav.write_program` writes) can have a
+tail: `Title(..., tail="black.m2ts")`, a clip that plays after it where a
+menu or a stop follows, and not between two titles. It is for a few seconds
+of black and silence. A set-top player was seen to go on to the menu with
+the end of a long title not shown; a player that goes on as soon as it has
+read the last clip leaves out the tail then, and not the title's end. Encode
+the tail with the title's frame rate and as many sound tracks, in the same
+languages (`tail_audio` where they are coded otherwise, AC-3 after a DTS-HD
+title): the player keeps the number of the track a viewer chose. Titles may
+share one clip, which is on the disc once. A tail is not a chapter, a
+slideshow (`hold`) has none, and `bdmvkit.nav.tailed(program)` lists the
+titles whose tail the disc plays, before any clip exists.
 
 A menu is a picture and its buttons. Each button is a picture of how it
 looks when selected (and, if given, when activated and before it is
@@ -296,6 +311,18 @@ How the disc is laid out:
 * A menu is an interactive title after the titles: its picture held as a
   still, with its buttons as an Interactive Graphics stream in its clip.
   The menus are encoded when the disc is written (ffmpeg).
+* Every clip on the disc is a whole number of aligned units: 32 source
+  packets, 6144 bytes, three sectors (the BDA's white paper on BD-ROM, 2.B,
+  3.1). ffmpeg stops at its last packet, wherever that is, so
+  `write_program` fills the last unit of the copy on the disc with null
+  packets (PID 0x1FFF, as US 7,865,062 B2 says), each arriving one packet's
+  time after the one before, and the clip information counts them. Without
+  them libbluray, which reads by the unit, leaves out what is in the last
+  one (0.12 and before).
+* A title's tail is a play item of its own after the title's (or after the
+  last title of a playlist or play all), without a chapter mark. Its clip
+  comes after all the others, the angles' too, so a disc without tails keeps
+  its clip numbers.
 * A title with angles is one play item whose angle block names the clip of
   each angle after the first; each angle is a clip of its own, numbered
   after all the others (a disc without angles keeps its clip numbers), with
@@ -346,6 +373,7 @@ checks the sections above name:
   whose pictures do not start and end with angle 1's, an angle's clip
   without the title's sound and subtitle tracks, and a pop-up menu on a
   title with angles;
+* a tail with more or fewer sound tracks than its title;
 * a `disc.json` value of the wrong JSON type (a list where an object goes,
   a string where a number goes, a number with a fraction where a track
   number goes, `true` where a title number goes).
@@ -393,6 +421,10 @@ The tests encode real clips, write a disc, and read it back with
   angle changed half way, goes on in the other clip at the same time;
   ffprobe reads every angle's clip and ffmpeg's Blu-ray reader decodes
   each angle (`tests/test_angles.py`);
+* that a clip of any length ends on a whole aligned unit, with nothing that
+  was in it changed, and that libbluray reads a title and its tail to the
+  last packet; where a tail plays and where it does not
+  (`tests/test_tail.py`);
 * the commands every kind of action, title, playlist and menu turns into;
 * that bad input stops with a `BdmvError` saying what is wrong
   (`tests/test_errors.py`).
@@ -414,7 +446,7 @@ the section CRC made again), the disc's navigation from a program
 (`bdmvkit.nav.write_program` with what it uses: `bdmvkit.program`, the
 titles, playlists, menus and their checks; `bdmvkit.clip`, the clip
 information with its EP map; `bdmvkit.playlist`, the playlists with their
-chapter marks, stream tables and angle blocks; `bdmvkit.hdmv`, the navigation commands,
+chapter marks, stream tables, angle blocks and tails; `bdmvkit.hdmv`, the navigation commands,
 `index.bdmv` and `MovieObject.bdmv`; `bdmvkit.uops` and
 `bdmvkit.formats`), PGS subtitles (`bdmvkit.pgs`: `timeline`, `indexed`,
 `palette`, `picture_palette`, `rle` and `write_sup`, and `forced_flags`,
@@ -440,13 +472,13 @@ frames or index pictures), `readsup FILE.sup` (a track read back) and `ig
 SPEC.json OUT` (a menu's buttons from RGBA pictures), `encodeclip
 SPEC.json` (`encode.encode_clip` with every option) and `disc DISC.json OUT
 [--move] [--fast]` (`build`, the clips moved with `--move`).
-`tests/test_rust_parity.py` runs both on the same inputs, 1059 command
+`tests/test_rust_parity.py` runs both on the same inputs, 1155 command
 lines (clips made byte by byte, broken ones among them, and clips encoded
 by bdmvkit with ffmpeg: 1080p and 1080i, AC-3, LPCM and DTS, 32 sound
 tracks, subtitles, a menu and a pop-up menu; programs with titles,
 chapters, playlists in order, random and shuffled, still and moving menus,
-pop-up menus, transitions, titles with angles and every refusal of the
-checks; subtitle cues
+pop-up menus, transitions, titles with angles, tails, clips of every length
+up to a whole aligned unit and every refusal of the checks; subtitle cues
 close together, forced, empty, cut short, of many colours and of bad
 colours; tracks cut and broken at every kind of segment, and one ffmpeg
 read out of a clip; menus of buttons with and without their arrows, of

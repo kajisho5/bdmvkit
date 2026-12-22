@@ -9,6 +9,8 @@ WIDTH, HEIGHT = 1920, 1080
 MAX_VIDEO_BPS = 40_000_000     # primary video limit
 VBV_BUFFER = 30_000_000        # coded picture buffer at level 4.1
 TS_RATE = 48_000_000 // 8      # ts_recording_rate: the 48 Mbit/s maximum, in bytes/s
+UNIT_PACKETS = 32              # an aligned unit: 32 source packets of 192 bytes (three sectors)
+NULL_PID = 0x1FFF
 
 VIDEO_PID = 0x1011
 AUDIO_PID = 0x1100             # + track number

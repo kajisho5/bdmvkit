@@ -88,6 +88,11 @@ pub struct Title {
     pub hold: bool,
     /// Clips of its angles 2, 3 ... (`clip` is angle 1).
     pub angles: Vec<String>,
+    /// A clip played after it (some seconds of black and silence), where a
+    /// menu or a stop follows (nav::with_tail).
+    pub tail: Option<String>,
+    /// The sound tracks of that clip (None: the title's own).
+    pub tail_audio: Option<Vec<Audio>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -281,6 +286,12 @@ impl Program {
             for (k, a) in t.audio.iter().enumerate() {
                 if let Err(crate::errors::Error::Bdmv(m)) = rate_code(a.coding, a.rate) {
                     return bdmv(format!("title {}, sound track {}: {m}", repr_str(&t.id), k + 1));
+                }
+            }
+            if let (Some(_), Some(tail)) = (truthy(&t.tail), &t.tail_audio) {
+                if tail.len() != t.audio.len() {
+                    return bdmv(format!("title {}: its tail has {} sound tracks and the title {}; the track a \
+                                         viewer chose must be in both", repr_str(&t.id), tail.len(), t.audio.len()));
                 }
             }
         }
