@@ -2,7 +2,7 @@
 //! map (bdmvkit/clip.py).
 
 use crate::errors::{uncaught, Result};
-use crate::formats::{AUDIO_PID, CODING_H264, CODING_IG, IG_PID, PG_PID, PMT_PID, TS_RATE, VERSION, VIDEO_PID};
+use crate::formats::{VideoStream, AUDIO_PID, CODING_IG, H264, IG_PID, PG_PID, PMT_PID, TS_RATE, VERSION, VIDEO_PID};
 use crate::m2ts::ClipScan;
 use crate::playlist::{audio_attr, pg_attr, Track};
 use crate::py::{byte, u16_be, u32_be};
@@ -59,16 +59,33 @@ fn with_len(part: Vec<u8>) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// What clip.clpi's last arguments say of a clip: its video stream, its
+/// transport rate (bytes/s) and the version of the disc's files.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stream {
+    pub video: VideoStream,
+    pub ts_rate: i64,
+    pub version: &'static [u8],
+}
+
+impl Default for Stream {
+    fn default() -> Self {
+        Stream { video: H264, ts_rate: TS_RATE, version: VERSION }
+    }
+}
+
 /// clip.clpi: clip information of one .m2ts.
-pub fn clpi(scan: &ClipScan, video_format: i64, frame_rate: i64, audio: &[Track], pg: &[String], ig: bool)
-            -> Result<Vec<u8>> {
+pub fn clpi(scan: &ClipScan, video_format: i64, frame_rate: i64, audio: &[Track], pg: &[String], ig: bool,
+            stream: &Stream) -> Result<Vec<u8>> {
+    // (Clip_stream_type, application_type and the TS type "HDMV" as in
+    // version 0200: no public description says that 0300 has others)
     let mut ts_type = vec![0x80u8];
     ts_type.extend_from_slice(b"HDMV");
     ts_type.extend_from_slice(&[0; 25]);
     let mut info = u16_be(0)?.to_vec();
     info.extend_from_slice(&[1, 1]);
     info.extend_from_slice(&u32_be(0)?);
-    info.extend_from_slice(&u32_be(TS_RATE)?);
+    info.extend_from_slice(&u32_be(stream.ts_rate)?);
     info.extend_from_slice(&u32_be(scan.packets)?);
     info.extend_from_slice(&[0; 128]);
     info.extend_from_slice(&u16_be(ts_type.len() as i64)?);
@@ -85,7 +102,8 @@ pub fn clpi(scan: &ClipScan, video_format: i64, frame_rate: i64, audio: &[Track]
     let seq = with_len(seq)?;
     let isrc = [b'0'; 12];
     let mut streams = u16_be(VIDEO_PID)?.to_vec();
-    let mut coding = vec![CODING_H264 as u8, byte(video_format << 4 | frame_rate)?, 3 << 4, 0, 0];
+    let mut coding = vec![stream.video.coding as u8, byte(video_format << 4 | frame_rate)?, 3 << 4,
+                          stream.video.colours(), 0];
     coding.extend_from_slice(&isrc);
     coding.extend_from_slice(&[0; 4]);
     streams.push(byte(coding.len() as i64)?);
@@ -129,7 +147,7 @@ pub fn clpi(scan: &ClipScan, video_format: i64, frame_rate: i64, audio: &[Track]
         body.extend(part);
     }
     let mut out = b"HDMV".to_vec();
-    out.extend_from_slice(VERSION);
+    out.extend_from_slice(stream.version);
     for &o in &offsets[1..] {
         out.extend_from_slice(&u32_be(o)?);
     }

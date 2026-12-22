@@ -1,7 +1,7 @@
 """Clip information (.clpi): a clip's streams, time span and entry-point map."""
 
-from .formats import (AUDIO_PID, CODING_H264, CODING_IG, IG_PID, PG_PID, PMT_PID, TS_RATE,
-                      VERSION, VIDEO_PID)
+from .formats import (AUDIO_PID, CODING_IG, H264, IG_PID, PG_PID, PMT_PID, TS_RATE, VERSION,
+                      VIDEO_PID)
 from .hdmv import _pad, _u8, _u16, _u32
 from .playlist import _audio_attr, _pg_attr
 
@@ -30,11 +30,16 @@ def ep_map(entries):
     return head + one
 
 
-def clpi(scan, video_format, frame_rate, audio, pg=(), ig=False):
+def clpi(scan, video_format, frame_rate, audio, pg=(), ig=False, video=H264, ts_rate=TS_RATE,
+         version=VERSION):
     """Clip information of one .m2ts: its streams, time span and EP map.
-    audio: [(coding, channels, lang3[, rate])]; pg: [lang3]; ig: menu buttons."""
+    audio: [(coding, channels, lang3[, rate])]; pg: [lang3]; ig: menu buttons;
+    video: its formats.VideoStream; ts_rate: its transport rate, bytes/s."""
+    # (Clip_stream_type, application_type and the TS type "HDMV" are written
+    # as in version 0200 whatever the version: no public description says
+    # that 0300 has others)
     ts_type = bytes([0x80]) + b"HDMV" + bytes(9) + bytes(16)
-    info = _u16(0) + _u8(1) + _u8(1) + _u32(0) + _u32(TS_RATE) + _u32(scan.packets) + \
+    info = _u16(0) + _u8(1) + _u8(1) + _u32(0) + _u32(ts_rate) + _u32(scan.packets) + \
         bytes(128) + _u16(len(ts_type)) + ts_type
     info = _u32(len(info)) + info
     start, end = scan.first_pts // 2, scan.end_pts // 2
@@ -43,7 +48,8 @@ def clpi(scan, video_format, frame_rate, audio, pg=(), ig=False):
     seq = _u32(len(seq)) + seq
     isrc = b"0" * 12
     streams = _u16(VIDEO_PID)
-    coding = bytes([CODING_H264, video_format << 4 | frame_rate, 3 << 4, 0, 0]) + isrc + bytes(4)
+    coding = bytes([video.coding, video_format << 4 | frame_rate, 3 << 4, video.colours, 0]) + \
+        isrc + bytes(4)
     streams += _u8(len(coding)) + coding
     for k, tr in enumerate(audio):
         coding = _audio_attr(tr) + isrc + bytes(4)
@@ -66,5 +72,5 @@ def clpi(scan, video_format, frame_rate, audio, pg=(), ig=False):
         part = _pad(part, 4)
         body += part
         pos += len(part)
-    return b"HDMV" + VERSION + b"".join(_u32(o) for o in offsets[1:]) + _u32(0) + \
+    return b"HDMV" + version + b"".join(_u32(o) for o in offsets[1:]) + _u32(0) + \
         bytes(12) + body

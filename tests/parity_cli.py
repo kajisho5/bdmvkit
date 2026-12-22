@@ -32,12 +32,13 @@ This driver adds, for them:
 The JSON of `program`: {"titles": [TITLE], "playlists": [{"id", "items":
 [{"title", "first", "last"}], "order", "end"}], "menus": [{"id", "clip",
 "buttons": [BUTTON], "fps", "default", "still", "still_time",
-"loop_point", "loop", "end", "music", "prohibit"}], "first_play",
+"loop_point", "loop", "end", "music", "prohibit", "dynamic_range"}], "first_play",
 "title_key", "fps", "video", "transitions": {name: clip}}, a TITLE {"id",
 "clip", "fps": [num, den], "chapters", "audio": [{"coding", "channels",
 "lang", "default", "rate"}], "subtitles": [{"lang", "default", "forced"}],
 "end", "prohibit", "popup", "popup_buttons": [BUTTON], "hold", "angles":
-[clip], "tail": clip, "tail_audio": as "audio"}, a BUTTON
+[clip], "tail": clip, "tail_audio": as "audio", "video", "ts_rate",
+"dynamic_range", "color_space"}, a BUTTON
 {"id", "action", "audio", "subtitle", "transition", "override"}; ids and
 clips are required, every other key may be left out (the dataclasses'
 defaults).
@@ -118,13 +119,15 @@ def _program(spec):
         t.get("end"), list(t.get("prohibit", [])), bool(t.get("popup", False)),
         [_button(b) for b in t.get("popup_buttons", [])], bool(t.get("hold", False)),
         list(t.get("angles", [])), t.get("tail"),
-        None if t.get("tail_audio") is None else _audio(t["tail_audio"])) for t in spec["titles"]]
+        None if t.get("tail_audio") is None else _audio(t["tail_audio"]), t.get("video"), t.get("ts_rate"),
+        t.get("dynamic_range", "sdr"), t.get("color_space")) for t in spec["titles"]]
     playlists = [program.Playlist(p["id"], [program.PlaylistItem(i["title"], i.get("first", 1), i.get("last"))
                                             for i in p["items"]], p.get("order", "sequential"), p.get("end"))
                  for p in spec.get("playlists", [])]
     menus = [program.Menu(m["id"], m["clip"], [_button(b) for b in m["buttons"]], _fps(m.get("fps")),
                           m.get("default"), bool(m.get("still", True)), m.get("still_time"), m.get("loop_point"),
-                          m.get("loop"), m.get("end"), bool(m.get("music", False)), list(m.get("prohibit", [])))
+                          m.get("loop"), m.get("end"), bool(m.get("music", False)), list(m.get("prohibit", [])),
+                          m.get("dynamic_range", "sdr"))
              for m in spec.get("menus", [])]
     return program.Program(titles, playlists, menus, spec.get("first_play"), spec.get("title_key"),
                            _fps(spec.get("fps")), spec.get("video", "1080"), dict(spec.get("transitions", {})))

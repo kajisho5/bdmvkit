@@ -91,7 +91,8 @@ class WriteProgram(unittest.TestCase):
                      menus=[menu(default="zz")])
 
     def test_video(self):
-        self.refused("video '2160': a disc is \"1080\" or \"720\"", [title()], video="2160")
+        for video in ("4320", "1080p"):
+            self.refused(f"video '{video}': a disc is \"1080\", \"720\" or \"2160\"", [title()], video=video)
 
     def test_empty_title_id(self):
         self.write([title(""), title("2", "b.m2ts", end="chapter::1")])

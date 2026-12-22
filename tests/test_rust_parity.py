@@ -653,7 +653,8 @@ def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
             ("a frame rate of none", dict(titles=[T("1", fps=[30, 1])])),
             ("a frame rate of none, as floats", dict(titles=[T("1", fps=[29.97, 1])])),
             ("50 fps on 1080", dict(titles=[T("1", fps=[50, 1])])),
-            ("a video named 2160", dict(titles=[T("1", fps=[25, 1])], video="2160")),
+            ("a video named 4320", dict(titles=[T("1", fps=[25, 1])], video="4320")),
+            ("H.264 on a disc of 2160 lines", dict(titles=[T("1", fps=[25, 1])], video="2160")),
             ("a video named 1080p", dict(titles=[T("1")], video="1080p")),
             ("a menu's frame rate", dict(titles=[a, b], menus=[{**menu, "fps": [60, 1]}, extra], playlists=[pl])),
             ("a transition's frame rate", dict(titles=[a, b], menus=[menu, extra, tr], playlists=[pl],
@@ -682,6 +683,7 @@ def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
         files["k.m2ts"] = fx / "nokey.m2ts"
         c = prog(files, **spec)
         yield f"program refuses {name}", c
+    yield from picture_cases(fx, clips, T("1"), menu, extra, tr)
     yield "program, no titles key", Case(["program", "spec.json", "out"], {"spec.json": b"{}"})
     yield "program, a title with no id", Case(["program", "spec.json", "out"],
                                               {"spec.json": b'{"titles": [{"clip": "a.m2ts"}]}'})
@@ -700,6 +702,70 @@ def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
     yield "program, a clip already in place, by another path", Case(["program", "spec.json", "o", "--move"], {
         "spec.json": json.dumps({"titles": [T("1", "o/BDMV/../BDMV/STREAM/./00001.m2ts")]}).encode(),
         "o/BDMV/STREAM/00001.m2ts": clips["a.m2ts"]})
+
+
+def picture_cases(fx, clips, a, menu, extra, tr):
+    """Titles with a kind of picture and a transport rate of their own, and
+    discs of 2160 lines (0.14)."""
+    p60, camera = {"video": "1080p", "fps": [60000, 1001]}, {"ts_rate": 3_500_000}
+    x = dict(length=13)                                    # (x.m2ts, whose last unit is filled at the rate)
+    yield "program, 1080p59.94 titles at 28 Mbit/s", prog(clips, [
+        T("1", "x.m2ts", **p60, **camera), T("2", "b.m2ts", video="1080p", fps=[25, 1]),
+        T("3", "b.m2ts", video="1080p", tail="x.m2ts"), T("4", "b.m2ts", tail="x.m2ts", **camera),
+        T("5", "b.m2ts", tail="x.m2ts", ts_rate=6_000_000), T("6", "b.m2ts", tail="x.m2ts"),
+        T("7", "x.m2ts", angles=["x.m2ts"], **p60, **camera), T("8", "b.m2ts", video="720", fps=[50, 1])], **x)
+    yield "program, a 1080 title on a 720 disc", prog(clips, [T("1"), T("2", video="1080", fps=[25, 1])], video="720")
+    hevc = [(0x24, 0x1011, b"")] + AUDIO + [(0x90, 0x1200, b"")]
+    uhd = dict(clips)
+    for name, pmt in (("h.m2ts", hevc), ("i.m2ts", [(0x24, 0x1011, b""), (0x91, 0x1400, b"")]),
+                      ("nothing.m2ts", AUDIO)):
+        (fx / name).write_bytes(clip(gops=2, pmt=pmt_packets(pmt_section(pmt))) + more(n=3))
+        uhd[name] = fx / name
+    ac3 = {"coding": AC3, "lang": "eng"}
+    menus = [{**menu, "clip": "i.m2ts", "buttons": [B("p", "title:1", transition="wipe")], "fps": [60000, 1001]},
+             {**extra, "clip": "i.m2ts", "buttons": [B("res", "title:2", transition="fade")], "dynamic_range": "hdr10"}]
+    disc = dict(video="2160", menus=menus, transitions={"wipe": "h.m2ts", "fade": "h.m2ts"}, first_play="menu:main")
+    titles = [T(str(k), "h.m2ts", fps=fps, audio=[ac3], subtitles=[{"lang": "jpn"}], **kw) for k, (fps, kw) in enumerate((
+        ([24000, 1001], {}), ([24, 1], {"dynamic_range": "hdr10"}), ([25, 1], {"color_space": "bt2020"}),
+        ([50, 1], {"video": "2160", "dynamic_range": "hdr10", "angles": ["h.m2ts"], "tail": "h.m2ts"}),
+        ([60000, 1001], {"ts_rate": 13_536_000, "tail": "h.m2ts"}), ([30000, 1001], {"dynamic_range": "hdr10",
+                                                                                 "color_space": "bt2020"})), 1)]
+    yield "program, 2160 lines", prog(uhd, titles, **disc)
+    lists = [{"id": "p", "items": [{"title": "2"}, {"title": "1"}]},
+             {"id": "s", "items": [{"title": "4"}, {"title": "1"}], "order": "shuffle"}]
+    for first, key in (("menu:extra", None), ("title:2", None), ("chapter:2:1", None), ("playlist:p", None),
+                       ("playlist:s", None), ("playall", None), ("stop", None), ("lastmenu", None),
+                       ("lastmenu", "menu:extra"), ("lastmenu", "lastmenu"), (None, "menu:extra")):
+        yield f"program, 2160 lines, first play {first}, Top Menu {key}", prog(
+            uhd, titles, **{**disc, "first_play": first, "title_key": key, "playlists": lists})
+    h, hdr = T("1", "h.m2ts"), {"dynamic_range": "hdr10"}
+    for name, spec in (
+            ("a title of a kind of none", dict(titles=[{**a, "video": "576"}])),
+            ("a title of 2160 lines on a 1080 disc", dict(titles=[{**a, "video": "2160"}])),
+            ("a title of 1080 lines on a 2160 disc", dict(titles=[{**h, "video": "1080p"}], video="2160")),
+            ("1080p at 24", dict(titles=[{**a, "video": "1080p", "fps": [24, 1]}])),
+            ("1080p of a tail at 24", dict(titles=[{**a, "video": "1080p", "fps": [24, 1], "tail": "b.m2ts"}])),
+            ("2160p at 30", dict(titles=[{**h, "fps": [30, 1]}], video="2160")),
+            ("no transport rate", dict(titles=[{**a, "ts_rate": 0}])),
+            ("a transport rate over 48 Mbit/s", dict(titles=[{**a, "ts_rate": 6_000_001}])),
+            ("a transport rate of 33 bits", dict(titles=[{**h, "ts_rate": 1 << 32}], video="2160")),
+            ("a dynamic range of none", dict(titles=[{**h, "dynamic_range": "hlg"}], video="2160")),
+            ("a colour space of none", dict(titles=[{**h, "color_space": "p3"}], video="2160")),
+            ("a menu's dynamic range of none", dict(titles=[h], video="2160",
+                                                    menus=[{**menus[1], "dynamic_range": "HDR10",
+                                                              "buttons": [B("res", "title:1")]}])),
+            ("HDR10 on 1080", dict(titles=[{**a, **hdr}])),
+            ("BT.2020 on 720", dict(titles=[{**a, "color_space": "bt2020"}], video="720")),
+            ("an HDR10 menu on 1080", dict(titles=[a], menus=[{**tr, "id": "t", "buttons": [B("p", "title:1")], **hdr}])),
+            ("HDR10 in BT.709", dict(titles=[{**h, **hdr, "color_space": "bt709"}], video="2160")),
+            ("a transition of two ranges", dict(titles=[h, T("2", "h.m2ts")], video="2160", transitions=disc["transitions"],
+                                                menus=[menus[0], {**menus[1], "buttons": menus[0]["buttons"],
+                                                                  "default": None}])),
+            ("an H.264 menu on 2160", dict(titles=[h], video="2160", menus=[{**menus[0], "clip": "m.m2ts"}],
+                                           transitions=disc["transitions"])),
+            ("a 2160 title with no picture", dict(titles=[T("1", "nothing.m2ts")], video="2160")),
+            ("a missing clip of 2160", dict(titles=[h, T("2", "none.m2ts")], video="2160"))):
+        yield f"program refuses {name}", prog(uhd, **spec)
 
 
 @unittest.skipUnless(CARGO, "needs cargo (the Rust toolchain)")
@@ -1429,7 +1495,8 @@ def tool_cases(fx):
 
     # a disc description of the wrong JSON types: the same BdmvError
     bad = [[], "x", None, 1, {"first_play": 3}, {"titles": {}}, {"titles": None}, {"playlists": "a"},
-           {"menus": 1}, {"titles": ["p24.m2ts"]}]
+           {"menus": 1}, {"titles": ["p24.m2ts"]}, {"video": "2160", "titles": [t24]},
+           {"video": 2160, "titles": [t24]}]
     for t in ({"clip": None}, {"clip": ""}, {"clip": 5}, {"fps": None}, {"fps": [24000, 1001]}, {"fps": True},
               {"chapters": "0"}, {"chapters": [0, "1"]}, {"chapters": [True]}, {"chapters": None},
               {"audio": "ac3"}, {"audio": ["ac3"]}, {"audio": [[5, 2, "en"]]}, {"audio": [["ac3", 2]]},

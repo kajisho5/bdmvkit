@@ -464,6 +464,10 @@ def _check(spec):
     if not is_object(spec):
         raise BdmvError(f"the disc description must be an object, not {_kind(spec)}")
     check("", spec, TOP)
+    if spec.get("video") in ("2160", 2160):
+        raise BdmvError('the disc description: a disc of 2160 lines cannot be built from it, as bdmvkit\'s own '
+                        'encoder makes H.264 alone. Encode HEVC clips and write them with '
+                        'bdmvkit.nav.write_program (Program.video "2160")')
     for n, t in enumerate(spec.get("titles", [])):
         check(f"titles[{n}]", t, TITLE)
         if t.get("popup"):

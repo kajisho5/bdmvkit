@@ -642,6 +642,10 @@ fn read_program(spec: &Json) -> Result<Program> {
                 Some(v) if !matches!(v, Json::Null) => Some(audio_tracks(t, "tail_audio")?),
                 _ => None,
             },
+            video: opt_str(t, "video")?,
+            ts_rate: opt_int(t, "ts_rate")?,
+            dynamic_range: match t.get("dynamic_range") { Some(v) => string(v, "dynamic_range")?, None => "sdr".into() },
+            color_space: opt_str(t, "color_space")?,
         });
     }
     let mut playlists = Vec::new();
@@ -679,6 +683,7 @@ fn read_program(spec: &Json) -> Result<Program> {
             end: opt_str(m, "end")?,
             music: flag(m, "music", false),
             prohibit: strings(m, "prohibit")?,
+            dynamic_range: match m.get("dynamic_range") { Some(v) => string(v, "dynamic_range")?, None => "sdr".into() },
         });
     }
     let mut transitions = Vec::new();

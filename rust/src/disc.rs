@@ -268,6 +268,10 @@ impl Disc {
                 angles: t.angles.clone(),
                 tail: None,
                 tail_audio: None,
+                video: None,
+                ts_rate: None,
+                dynamic_range: "sdr".into(),
+                color_space: None,
             });
         }
         let mut menus = Vec::new();
@@ -283,6 +287,7 @@ impl Disc {
                 fps: Some((Num::Int(m.fps.0), Num::Int(m.fps.1))), default: m.default.clone(), still, still_time,
                 loop_point: if still { None } else { m.loop_point }, loop_: m.loop_, end: m.end.clone(),
                 music: truthy(&m.music), prohibit: m.prohibit.clone(),
+                dynamic_range: "sdr".into(),
             });
         }
         let first_menu = self.menus.first().map(|m| format!("menu:{}", m.id));
@@ -642,6 +647,17 @@ pub fn check_description(spec: &Json) -> Result<()> {
         return bdmv(format!("the disc description must be an object, not {}", kind(spec)));
     }
     check("", spec, &TOP)?;
+    let uhd = match spec.get("video") {
+        Some(Json::Str(s)) => s == "2160",
+        Some(Json::Int(i)) => *i == 2160,
+        Some(Json::Float(x)) => *x == 2160.0,
+        _ => false,
+    };
+    if uhd {
+        return bdmv("the disc description: a disc of 2160 lines cannot be built from it, as bdmvkit's own encoder makes \
+                     H.264 alone. Encode HEVC clips and write them with bdmvkit.nav.write_program (Program.video \
+                     \"2160\")");
+    }
     for (n, t) in list_of(spec, "titles").iter().enumerate() {
         check(&format!("titles[{n}]"), t, &TITLE)?;
         if let Some(p) = t.get("popup").filter(|p| p.truthy()) {

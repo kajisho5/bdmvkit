@@ -18,7 +18,9 @@ import shutil
 
 from .clip import clpi
 from .errors import BdmvError
-from .formats import AUDIO_PID, CODING_AC3, DTS_CODINGS, video_codes
+from . import formats
+from .formats import (AUDIO_PID, CODING_AC3, CODING_HEVC, DTS_CODINGS, H264, VIDEO_PID,
+                      video_codes, video_stream)
 from .hdmv import (add, goto, if_at_least, if_equal, if_not_equal, index_bdmv, jump_object,
                    jump_title, jump_title_reg, move, movie_objects, play_pl, play_pl_mark, resume,
                    rnd, set_button, set_streams, set_subtitles)
@@ -79,6 +81,7 @@ class Piece:
     angles: list = dataclasses.field(default_factory=list)   # clip names of angles 2, 3 ...
     tail: object = None   # the Piece played after it (with_tail)
     marked: bool = True   # its chapters are marks of the playlist (a tail's are not)
+    video: object = H264  # formats.VideoStream: the clip's coding and colours
 
     def item(self, first=1, last=None):
         """PlayItem covering chapters first..last (1-based, inclusive)."""
@@ -86,6 +89,8 @@ class Piece:
         stop = self.marks[last] if last and last < len(self.marks) else self.end
         item = (self.clip, start, stop, self.video_format, self.frame_rate, self.audio, self.pg,
                 self.ig, self.still, self.uo)
+        if self.video != H264:
+            return item + (self.angles, self.video)
         return item + (self.angles,) if self.angles else item
 
 
@@ -347,11 +352,18 @@ def tailed(program):
     return [t.id for t in p.titles if t.id in out and not t.hold]
 
 
-def _codes(fps, program):
-    codes = video_codes(fps, program.video)
+def _codes(fps, program, video=None):
+    """The codes of pictures at `fps`, of a title's own kind `video` or the
+    program's."""
+    video = video or program.video
+    codes = video_codes(fps, video)
     if codes is None:
-        raise BdmvError(f"{fps[0]}/{fps[1]} fps has no Blu-ray {program.video} format")
+        raise BdmvError(f"{fps[0]}/{fps[1]} fps has no Blu-ray {video} format")
     return codes
+
+
+def _title_stream(title, program):
+    return video_stream(program.video, title.dynamic_range, title.color_space)
 
 
 def write_program(program, out_dir, move=True):
@@ -361,8 +373,6 @@ def write_program(program, out_dir, move=True):
     program.check()
     p = program
     fps = p.fps or p.titles[0].fps
-    for d in DIRS:
-        os.makedirs(os.path.join(out_dir, d), exist_ok=True)
     # a clip used more than once is copied for all but its last use (moved
     # then, with `move`), and not moved at all when one use is in place
     tails = {}                    # (clip, its streams): the first title with it
@@ -372,13 +382,19 @@ def write_program(program, out_dir, move=True):
     sources = [t.clip for t in p.titles] + [m.clip for m in p.menus] + \
         [p.transitions[key] for key in sorted({key[0] for key in p.link_transitions})] + \
         [a for t in p.titles for a in t.angles] + [t.tail for t in tails.values()]
+    if p.video == "2160":
+        for src in sources:
+            _check_hevc(src)
+    for d in DIRS:
+        os.makedirs(os.path.join(out_dir, d), exist_ok=True)
+    version, disc_ts_rate = formats.version(p.video), formats.ts_rate(p.video)
     uses = {}
     for src in sources:
         uses[os.path.abspath(src)] = uses.get(os.path.abspath(src), 0) + 1
     in_place = {os.path.abspath(os.path.join(out_dir, "BDMV", "STREAM", f"{k:05d}.m2ts"))
                 for k in range(1, len(sources) + 1)}
 
-    def clip(src, name):
+    def clip(src, name, ts_rate=disc_ts_rate):
         dest = os.path.join(out_dir, "BDMV", "STREAM", f"{name}.m2ts")
         full = os.path.abspath(src)
         uses[full] -= 1
@@ -387,7 +403,7 @@ def write_program(program, out_dir, move=True):
                 shutil.move(src, dest)
             else:
                 shutil.copyfile(src, dest)
-        fill_last_unit(dest)
+        fill_last_unit(dest, ts_rate)
         return dest
 
     def scanned(src):
@@ -400,20 +416,22 @@ def write_program(program, out_dir, move=True):
         name = f"{n:05d}"
         scan = scanned(t.clip)
         spans[t.id] = (scan.first_pts, scan.end_pts)
-        video_format, frame_rate = _codes(t.fps, p)
+        video_format, frame_rate = _codes(t.fps, p, t.video)
+        video, ts_rate = _title_stream(t, p), t.ts_rate or disc_ts_rate
         audio = [(a.coding, a.channels, a.lang, a.rate) for a in t.audio]
         pg = [s.lang for s in t.subtitles]
         marks = chapter_marks(t.chapters, scan)
         chapters.append(len(marks))
         pieces[t.id] = Piece(name, video_format, frame_rate, audio, pg, marks,
-                             scan.end_pts // 2, ig=t.popup, hold=t.hold, uo=mask(t.prohibit))
+                             scan.end_pts // 2, ig=t.popup, hold=t.hold, uo=mask(t.prohibit), video=video)
         types = audio_stream_types(t)
         _write(out_dir, os.path.join("CLIPINF", f"{name}.clpi"),
-               clpi(scan, video_format, frame_rate, audio, pg, ig=t.popup))
+               clpi(scan, video_format, frame_rate, audio, pg, ig=t.popup, video=video,
+                    ts_rate=ts_rate, version=version))
         if types:
-            set_stream_types(clip(t.clip, name), types)
+            set_stream_types(clip(t.clip, name, ts_rate), types)
         else:
-            clip(t.clip, name)
+            clip(t.clip, name, ts_rate)
     for a in p.actions():
         kind, tid, c = parse_action(a)
         if kind == "chapter" and c > chapters[p.titles.index(p.title(tid))]:
@@ -430,6 +448,7 @@ def write_program(program, out_dir, move=True):
         name = f"{k:05d}"
         scan = scanned(m.clip)
         video_format, frame_rate = _codes(m.fps or fps, p)
+        video = video_stream(p.video, m.dynamic_range)
         audio = [(CODING_AC3, 2, "und")] if m.music else []
         marks = [scan.first_pts // 2]
         if m.loop_point:
@@ -439,21 +458,25 @@ def write_program(program, out_dir, move=True):
         still = ((1, m.still_time) if m.still_time else 2) if m.still else 0
         pieces[f"menu:{m.id}"] = Piece(name, video_format, frame_rate, audio, [], marks,
                                        scan.end_pts // 2, ig=True, still=still,
-                                       uo=mask(m.prohibit))
+                                       uo=mask(m.prohibit), video=video)
         loops[m.id] = (m.still, len(marks) - 1)
         _write(out_dir, os.path.join("CLIPINF", f"{name}.clpi"),
-               clpi(scan, video_format, frame_rate, audio, (), ig=True))
+               clpi(scan, video_format, frame_rate, audio, (), ig=True, video=video,
+                    ts_rate=disc_ts_rate, version=version))
         clip(m.clip, name)
     first = len(p.titles) + len(p.menus) + 1
     for k, key in enumerate(sorted({key[0] for key in p.link_transitions}), first):
         name = f"{k:05d}"
         scan = scanned(p.transitions[key])
         video_format, frame_rate = _codes(fps, p)
+        # (a clip between a menu and what its button starts: of the menu's range)
+        video = video_stream(p.video, p.transition_menus(key)[0].dynamic_range)
         audio = [(CODING_AC3, 2, "und")]
         pieces[key] = Piece(name, video_format, frame_rate, audio, [], [scan.first_pts // 2],
-                            scan.end_pts // 2)
+                            scan.end_pts // 2, video=video)
         _write(out_dir, os.path.join("CLIPINF", f"{name}.clpi"),
-               clpi(scan, video_format, frame_rate, audio))
+               clpi(scan, video_format, frame_rate, audio, video=video, ts_rate=disc_ts_rate,
+                    version=version))
         clip(p.transitions[key], name)
     # the angles' clips, after all the others (a disc without angles keeps
     # its clip numbers): each its own clip with the title's streams, played
@@ -473,12 +496,13 @@ def write_program(program, out_dir, move=True):
                                 f"angle 1 from {first_pts / 90000:.3f} s to {end_pts / 90000:.3f} s; "
                                 "the angles of a title must start and end together")
             _write(out_dir, os.path.join("CLIPINF", f"{name}.clpi"),
-                   clpi(scan, piece.video_format, piece.frame_rate, piece.audio, piece.pg))
+                   clpi(scan, piece.video_format, piece.frame_rate, piece.audio, piece.pg,
+                        video=piece.video, ts_rate=t.ts_rate or disc_ts_rate, version=version))
             types = audio_stream_types(t, src)
             if types:
-                set_stream_types(clip(src, name), types)
+                set_stream_types(clip(src, name, t.ts_rate or disc_ts_rate), types)
             else:
-                clip(src, name)
+                clip(src, name, t.ts_rate or disc_ts_rate)
             piece.angles.append(name)
     # the tails' clips, after the angles: one for all the titles that share it
     names = {}
@@ -487,19 +511,22 @@ def write_program(program, out_dir, move=True):
         k += 1
         scan = scanned(t.tail)
         spans[key] = (scan.first_pts, scan.end_pts)
-        video_format, frame_rate = _codes(t.fps, p)
+        video_format, frame_rate = _codes(t.fps, p, t.video)
+        ts_rate = t.ts_rate or disc_ts_rate
         _write(out_dir, os.path.join("CLIPINF", f"{name}.clpi"),
-               clpi(scan, video_format, frame_rate, list(key[2])))
+               clpi(scan, video_format, frame_rate, list(key[2]), video=_title_stream(t, p),
+                    ts_rate=ts_rate, version=version))
         types = audio_stream_types(t, t.tail, _tail_audio(t))
         if types:
-            set_stream_types(clip(t.tail, name), types)
+            set_stream_types(clip(t.tail, name, ts_rate), types)
         else:
-            clip(t.tail, name)
+            clip(t.tail, name, ts_rate)
     for t in p.titles:
         if t.tail:
             key, piece = _tail_key(t, p), pieces[t.id]
             piece.tail = Piece(names[key], piece.video_format, piece.frame_rate, list(key[2]), [],
-                               [spans[key][0] // 2], spans[key][1] // 2, uo=piece.uo, marked=False)
+                               [spans[key][0] // 2], spans[key][1] // 2, uo=piece.uo, marked=False,
+                               video=piece.video)
     nav = Navigation(p)
     for n, (kind, ident, end) in enumerate(nav.titles, 1):
         parts = _parts(p, nav, kind, ident, pieces)
@@ -510,20 +537,33 @@ def write_program(program, out_dir, move=True):
         # playlist or play all, each item keeps its own title's
         whole = pieces[ident if kind == "title" else f"menu:{ident}"].uo \
             if kind in ("title", "menu") else 0
-        _write(out_dir, os.path.join("PLAYLIST", f"{n:05d}.mpls"), mpls(items, marks, whole))
+        _write(out_dir, os.path.join("PLAYLIST", f"{n:05d}.mpls"),
+               mpls(items, marks, whole, version))
     for pid, numbers in nav.item_playlists.items():
         for it, n in zip(p.playlist(pid).items, numbers):
             items, marks = parts_items([(pieces[it.title], it.first, it.last)])
-            _write(out_dir, os.path.join("PLAYLIST", f"{n:05d}.mpls"), mpls(items, marks))
+            _write(out_dir, os.path.join("PLAYLIST", f"{n:05d}.mpls"),
+                   mpls(items, marks, version=version))
     first_piece = pieces[p.titles[0].id]
     interactive = {n for n, (kind, _, _) in enumerate(nav.titles, 1) if kind == "menu"}
     _write(out_dir, "index.bdmv", index_bdmv(list(range(len(nav.titles))), nav.first_play,
                                              nav.top_menu, first_piece.video_format,
-                                             first_piece.frame_rate, interactive))
-    _write(out_dir, "MovieObject.bdmv", movie_objects(nav.objects(loops)))
+                                             first_piece.frame_rate, interactive,
+                                             formats.DYNAMIC_RANGES[p.plays_first.dynamic_range],
+                                             version))
+    _write(out_dir, "MovieObject.bdmv", movie_objects(nav.objects(loops), version))
     return {"titles": len(nav.titles),
             "playlists": [f"{n:05d}.mpls" for n in range(1, len(nav.titles) + 1)],
             "chapters": chapters}
+
+
+def _check_hevc(clip):
+    """A disc of 2160 lines says its clips are HEVC: this one must be."""
+    got = stream_pids(clip).get(VIDEO_PID)
+    if got != CODING_HEVC:
+        what = f"video of stream type {got:#04x}" if got is not None else "no video"
+        raise BdmvError(f"{clip}: a disc of 2160 lines needs HEVC (stream type {CODING_HEVC:#04x}), "
+                        f"and this clip has {what}")
 
 
 def _tail_audio(title):
@@ -532,8 +572,9 @@ def _tail_audio(title):
 
 def _tail_key(title, program):
     """What makes two titles' tails the same clip on the disc."""
-    return (os.path.abspath(title.tail), _codes(title.fps, program),
-            tuple((a.coding, a.channels, a.lang, a.rate) for a in _tail_audio(title)))
+    return (os.path.abspath(title.tail), _codes(title.fps, program, title.video),
+            tuple((a.coding, a.channels, a.lang, a.rate) for a in _tail_audio(title)),
+            _title_stream(title, program), title.ts_rate or formats.ts_rate(program.video))
 
 
 def audio_stream_types(title, clip=None, audio=None):

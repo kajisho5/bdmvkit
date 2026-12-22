@@ -3,7 +3,7 @@
 //! where its layout comes from).
 
 use crate::errors::{uncaught, Result};
-use crate::formats::{rate_code, AUDIO_PID, CODING_H264, CODING_IG, CODING_PG, IG_PID, PG_PID, VERSION, VIDEO_PID};
+use crate::formats::{rate_code, VideoStream, AUDIO_PID, CODING_IG, CODING_PG, IG_PID, PG_PID, VIDEO_PID};
 use crate::py::{byte, u16_be, u32_be};
 
 /// A sound track as the playlists and clip information declare it:
@@ -37,8 +37,8 @@ pub fn ascii(s: &str) -> Result<Vec<u8>> {
     Ok(s.as_bytes().to_vec())
 }
 
-pub fn video_attr(video_format: i64, frame_rate: i64) -> Result<Vec<u8>> {
-    Ok(vec![CODING_H264 as u8, byte(video_format << 4 | frame_rate)?, 0, 0, 0])
+pub fn video_attr(video_format: i64, frame_rate: i64, video: &VideoStream) -> Result<Vec<u8>> {
+    Ok(vec![video.coding as u8, byte(video_format << 4 | frame_rate)?, video.colours(), 0, 0])
 }
 
 pub fn audio_attr(t: &Track) -> Result<Vec<u8>> {
@@ -64,7 +64,7 @@ pub enum Still {
 }
 
 /// A play item: (clip name, in, out, video_format, frame_rate, audio, pg,
-/// ig, still, uo), times in 45 kHz.
+/// ig, still, uo, angles, video), times in 45 kHz.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Item {
     pub clip: String,
@@ -79,6 +79,8 @@ pub struct Item {
     pub uo: u64,
     /// clip names of angles 2, 3 ... (empty: one angle)
     pub angles: Vec<String>,
+    /// the clip's coding and colours
+    pub video: VideoStream,
 }
 
 /// playlist.MULTI_ANGLE: is_multi_angle in the 16 bits whose low 4 are
@@ -109,8 +111,11 @@ fn stream_entry(out: &mut Vec<u8>, pid: i64, attr: Vec<u8>) -> Result<()> {
 }
 
 /// playlist.mpls: the items played one after the other, chapter marks
-/// (item index, time), and the whole playlist's UO mask.
-pub fn mpls(items: &[Item], marks: &[(i64, i64)], uo: u64) -> Result<Vec<u8>> {
+/// (item index, time), the whole playlist's UO mask, and the version of the
+/// disc's files.
+pub fn mpls(items: &[Item], marks: &[(i64, i64)], uo: u64, version: &[u8]) -> Result<Vec<u8>> {
+    // (the last 16 bits: 0x0800 is sdr_conversion_notification_flag by
+    // bluray.h's name; no public description says when it is set: 0)
     let mut app = u32_be(14)?.to_vec();
     app.extend_from_slice(&[0, 1]);
     app.extend_from_slice(&u16_be(0)?);
@@ -121,7 +126,7 @@ pub fn mpls(items: &[Item], marks: &[(i64, i64)], uo: u64) -> Result<Vec<u8>> {
         let mut stn = u16_be(0)?.to_vec();
         stn.extend_from_slice(&[1, byte(it.audio.len() as i64)?, byte(it.pg.len() as i64)?, it.ig as u8, 0, 0, 0, 0]);
         stn.extend_from_slice(&[0; 4]);
-        stream_entry(&mut stn, VIDEO_PID, video_attr(it.video_format, it.frame_rate)?)?;
+        stream_entry(&mut stn, VIDEO_PID, video_attr(it.video_format, it.frame_rate, &it.video)?)?;
         for (k, tr) in it.audio.iter().enumerate() {
             stream_entry(&mut stn, AUDIO_PID + k as i64, audio_attr(tr)?)?;
         }
@@ -173,7 +178,7 @@ pub fn mpls(items: &[Item], marks: &[(i64, i64)], uo: u64) -> Result<Vec<u8>> {
     let list_pos = 40 + app.len() as i64;
     let mark_pos = list_pos + pl.len() as i64;
     let mut out = b"MPLS".to_vec();
-    out.extend_from_slice(VERSION);
+    out.extend_from_slice(version);
     out.extend_from_slice(&u32_be(list_pos)?);
     out.extend_from_slice(&u32_be(mark_pos)?);
     out.extend_from_slice(&u32_be(0)?);
@@ -187,19 +192,21 @@ pub fn mpls(items: &[Item], marks: &[(i64, i64)], uo: u64) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::formats::{H264, VERSION};
 
     fn item(angles: &[&str]) -> Item {
         Item {
             clip: "00001".into(), in_time: 45000, out_time: 180000, video_format: 6, frame_rate: 1,
             audio: vec![Track { coding: 0x81, channels: 2, lang: "eng".into(), rate: None }], pg: vec![], ig: false,
             still: Still::Mode(0), uo: 0, angles: angles.iter().map(|s| s.to_string()).collect(),
+            video: H264,
         }
     }
 
     #[test]
     fn an_angle_block_after_the_still_time() {
-        let one = mpls(&[item(&[])], &[], 0).unwrap();
-        let three = mpls(&[item(&["00002", "00003"])], &[], 0).unwrap();
+        let one = mpls(&[item(&[])], &[], 0, VERSION).unwrap();
+        let three = mpls(&[item(&["00002", "00003"])], &[], 0, VERSION).unwrap();
         assert_eq!(three.len(), one.len() + 2 + 2 * 10);
         // the item starts after the playlist's 10 bytes (length, reserved,
         // counts) and its own 2-byte length

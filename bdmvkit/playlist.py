@@ -13,13 +13,13 @@ holds, so those two were observed with libbluray (a test tool here, used
 through its public API, bluray.h), see angle_block.
 """
 
-from .formats import (AUDIO_PID, CODING_H264, CODING_IG, CODING_PG, IG_PID, PG_PID, VERSION,
-                      VIDEO_PID, rate_code)
+from .formats import (AUDIO_PID, CODING_IG, CODING_PG, H264, IG_PID, PG_PID, VERSION, VIDEO_PID,
+                      rate_code)
 from .hdmv import _u8, _u16, _u32
 
 
-def _video_attr(video_format, frame_rate):
-    return bytes([CODING_H264, video_format << 4 | frame_rate, 0, 0, 0])
+def _video_attr(video_format, frame_rate, video=H264):
+    return bytes([video.coding, video_format << 4 | frame_rate, video.colours, 0, 0])
 
 
 def _audio_attr(track):
@@ -65,24 +65,27 @@ def angle_block(angles):
     return out
 
 
-def mpls(items, marks, uo=0):
+def mpls(items, marks, uo=0, version=VERSION):
     """A playlist. items: [(clip name, in, out, video_format, frame_rate,
-    audio, pg, ig, still[, uo[, angles]])] played one after the other, times in 45 kHz
+    audio, pg, ig, still[, uo[, angles[, video]]])] played one after the other, times in 45 kHz
     on each clip's time line, audio [(coding, channels, lang3, rate)], pg [lang3]
     (subtitles), ig: the clip carries menu buttons, still: 2 holds the
     last picture (a still menu), (1, s) holds it for s seconds, uo: the
     item's UO mask, angles: the clip names of its angles 2, 3 ... (a
-    multi-angle item: angle_block); marks: chapter marks as (item index, time); uo: the
+    multi-angle item: angle_block), video: the clip's formats.VideoStream; marks: chapter marks as (item index, time); uo: the
     whole playlist's UO mask (the remote keys it does not allow)."""
+    # (the last 16 bits: 0x0800 is sdr_conversion_notification_flag by
+    # bluray.h's name; no public description says when it is set, so it stays 0)
     app = _u32(14) + bytes([0, 1]) + _u16(0) + uo.to_bytes(8, "big") + _u16(0)
     body = b""
     for it in items:
         clip, in_time, out_time, video_format, frame_rate, audio, pg, ig, still = it[:9]
         item_uo = it[9] if len(it) > 9 else 0
         angles = it[10] if len(it) > 10 else ()
+        video = it[11] if len(it) > 11 else H264
         stn = _u16(0) + bytes([1, len(audio), len(pg), int(ig), 0, 0, 0, 0]) + bytes(4)
         entry = _u8(1) + _u16(VIDEO_PID) + bytes(6)
-        stn += _u8(len(entry)) + entry + _u8(5) + _video_attr(video_format, frame_rate)
+        stn += _u8(len(entry)) + entry + _u8(5) + _video_attr(video_format, frame_rate, video)
         for k, tr in enumerate(audio):
             entry = _u8(1) + _u16(AUDIO_PID + k) + bytes(6)
             stn += _u8(len(entry)) + entry + _u8(5) + _audio_attr(tr)
@@ -107,5 +110,5 @@ def mpls(items, marks, uo=0):
     mark = _u32(len(mark)) + mark
     list_pos = 40 + len(app)
     mark_pos = list_pos + len(playlist)
-    return b"MPLS" + VERSION + _u32(list_pos) + _u32(mark_pos) + _u32(0) + bytes(20) + app + \
+    return b"MPLS" + version + _u32(list_pos) + _u32(mark_pos) + _u32(0) + bytes(20) + app + \
         playlist + mark

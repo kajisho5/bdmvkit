@@ -2,9 +2,10 @@
 //! Blu-ray titles, the movie objects that play them, and the HDMV commands
 //! every action turns into (bdmvkit/nav.py).
 
-use crate::clip::clpi;
+use crate::clip::{clpi, Stream};
 use crate::errors::{bdmv, os_error, uncaught, Result};
-use crate::formats::{video_codes, Fps, AUDIO_PID, CODING_AC3, DTS_CODINGS, PMT_PID, VIDEO_PID};
+use crate::formats::{self, video_codes, video_stream, Fps, VideoStream, AUDIO_PID, CODING_AC3, CODING_HEVC, DTS_CODINGS,
+                     PMT_PID, VIDEO_PID};
 use crate::hdmv::{self, add, goto, if_at_least, if_equal, if_not_equal, jump_object, jump_title, jump_title_reg, move_,
                   play_pl, play_pl_mark, resume, rnd, set_button, set_streams, set_subtitles, Cmd};
 use crate::m2ts::{fill_last_unit, missing_packets, scan_m2ts, set_stream_types, stream_pids, ClipScan};
@@ -208,6 +209,8 @@ pub struct Piece {
     pub tail: Option<Box<Piece>>,
     /// its chapters are marks of the playlist (a tail's are not)
     pub marked: bool,
+    /// the clip's coding and colours
+    pub video: VideoStream,
 }
 
 /// list[i], with Python's negative indices and IndexError.
@@ -239,6 +242,7 @@ impl Piece {
             still: self.still,
             uo: self.uo,
             angles: self.angles.clone(),
+            video: self.video,
         })
     }
 }
@@ -694,11 +698,43 @@ impl<'a> Navigation<'a> {
     }
 }
 
-fn codes(fps: Fps, program: &Program) -> Result<(i64, i64)> {
-    match video_codes(fps, &program.video) {
+/// The codes of pictures at `fps`, of a title's own kind `video` or the
+/// program's.
+fn codes(fps: Fps, program: &Program, video: &Option<String>) -> Result<(i64, i64)> {
+    let video = truthy(video).unwrap_or(&program.video);
+    match video_codes(fps, video) {
         Some(c) => Ok(c),
-        None => bdmv(format!("{}/{} fps has no Blu-ray {} format", fps.0, fps.1, program.video)),
+        None => bdmv(format!("{}/{} fps has no Blu-ray {video} format", fps.0, fps.1)),
     }
+}
+
+/// What a title's clips (its own, its angles', its tail) say of themselves.
+fn title_stream(t: &Title, p: &Program) -> Stream {
+    Stream {
+        video: video_stream(&p.video, &t.dynamic_range, t.color_space.as_deref()),
+        ts_rate: t.ts_rate.unwrap_or(formats::ts_rate(&p.video)),
+        version: formats::version(&p.video),
+    }
+}
+
+/// ... a menu's, or a transition's of the menu's range
+fn menu_stream(dynamic_range: &str, p: &Program) -> Stream {
+    Stream {
+        video: video_stream(&p.video, dynamic_range, None),
+        ts_rate: formats::ts_rate(&p.video),
+        version: formats::version(&p.video),
+    }
+}
+
+/// nav._check_hevc: a disc of 2160 lines says its clips are HEVC: this one
+/// must be.
+fn check_hevc(clip: &str) -> Result<()> {
+    let got = stream_pids(clip, PMT_PID)?.iter().find(|(p, _)| *p == VIDEO_PID).map(|(_, t)| *t as i64);
+    if got == Some(CODING_HEVC) {
+        return Ok(());
+    }
+    let what = got.map_or("no video".to_string(), |t| format!("video of stream type {t:#04x}"));
+    bdmv(format!("{clip}: a disc of 2160 lines needs HEVC (stream type {CODING_HEVC:#04x}), and this clip has {what}"))
 }
 
 fn tail_audio(title: &Title) -> &[Audio] {
@@ -706,13 +742,14 @@ fn tail_audio(title: &Title) -> &[Audio] {
 }
 
 /// What makes two titles' tails the same clip on the disc: the file, its
-/// video codes and its sound tracks.
-type TailKey = (String, (i64, i64), Vec<Track>);
+/// video codes, its sound tracks, its colours and its transport rate.
+type TailKey = (String, (i64, i64), Vec<Track>, VideoStream, i64);
 
 fn tail_key(title: &Title, tail: &str, p: &Program) -> Result<TailKey> {
-    Ok((abspath(tail), codes(title.fps, p)?, tail_audio(title).iter()
+    let stream = title_stream(title, p);
+    Ok((abspath(tail), codes(title.fps, p, &title.video)?, tail_audio(title).iter()
         .map(|a| Track { coding: a.coding, channels: a.channels, lang: a.lang.clone(), rate: Some(a.rate) })
-        .collect()))
+        .collect(), stream.video, stream.ts_rate))
 }
 
 /// nav.audio_stream_types: [(PID, stream type)] the title's clip (or
@@ -764,9 +801,6 @@ fn pieces_set(pieces: &mut Vec<(String, Piece)>, key: String, piece: Piece) {
 pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Written> {
     p.check()?;
     let fps = p.fps.unwrap_or(p.titles[0].fps);
-    for d in DIRS {
-        makedirs(&join(out_dir, d))?;
-    }
     let stream = |name: &str| join(&join(&join(out_dir, "BDMV"), "STREAM"), &format!("{name}.m2ts"));
     // each clip played after a title, with the first title that has it
     let mut tails: Vec<(TailKey, &Title, &str)> = Vec::new();
@@ -783,16 +817,25 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     let mut transition_names: Vec<String> = p.link_transitions().into_iter().filter_map(|k| k.0).collect();
     transition_names.sort();
     transition_names.dedup();
-    let mut sources: Vec<String> = p.titles.iter().map(|t| abspath(&t.clip)).collect();
-    sources.extend(p.menus.iter().map(|m| abspath(&m.clip)));
+    let mut sources: Vec<&str> = p.titles.iter().map(|t| t.clip.as_str()).collect();
+    sources.extend(p.menus.iter().map(|m| m.clip.as_str()));
     for key in &transition_names {
-        sources.push(abspath(&p.transitions.iter().find(|(n, _)| n == key).unwrap().1));
+        sources.push(&p.transitions.iter().find(|(n, _)| n == key).unwrap().1);
     }
-    sources.extend(p.titles.iter().flat_map(|t| t.angles.iter().map(|a| abspath(a))));
-    sources.extend(tails.iter().map(|(key, ..)| key.0.clone()));
+    sources.extend(p.titles.iter().flat_map(|t| t.angles.iter().map(|a| a.as_str())));
+    sources.extend(tails.iter().map(|(_, _, tail)| *tail));
+    if p.video == "2160" {
+        for src in &sources {
+            check_hevc(src)?;
+        }
+    }
+    for d in DIRS {
+        makedirs(&join(out_dir, d))?;
+    }
+    let sources: Vec<String> = sources.into_iter().map(abspath).collect();
     let in_place: Vec<String> = (1..=sources.len()).map(|k| abspath(&stream(&format!("{k:05}")))).collect();
     let uses = std::cell::RefCell::new(sources);
-    let place = |src: &str, name: &str| -> Result<String> {
+    let place = |src: &str, name: &str, ts_rate: i64| -> Result<String> {
         let dest = stream(name);
         let full = abspath(src);
         let mut uses = uses.borrow_mut();
@@ -806,7 +849,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
                 copyfile(src, &dest)?
             }
         }
-        fill_last_unit(&dest)?;
+        fill_last_unit(&dest, ts_rate)?;
         Ok(dest)
     };
     // the clip's scan, with the null packets place() fills its last unit with
@@ -823,7 +866,8 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         let name = format!("{:05}", n + 1);
         let scan = scanned(&t.clip)?;
         spans.push((scan.first_pts, scan.end_pts));
-        let (video_format, frame_rate) = codes(t.fps, p)?;
+        let (video_format, frame_rate) = codes(t.fps, p, &t.video)?;
+        let stream = title_stream(t, p);
         let audio: Vec<Track> = t.audio.iter()
             .map(|a| Track { coding: a.coding, channels: a.channels, lang: a.lang.clone(), rate: Some(a.rate) })
             .collect();
@@ -834,11 +878,11 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         pieces_set(&mut pieces, t.id.clone(), Piece {
             clip: name.clone(), video_format, frame_rate, audio: audio.clone(), pg: pg.clone(), marks,
             end: scan.end_pts.div_euclid(2), ig: t.popup, hold: t.hold, still: Still::Mode(0), uo: mask(&names),
-            angles: vec![], tail: None, marked: true,
+            angles: vec![], tail: None, marked: true, video: stream.video,
         });
         let types = audio_stream_types(t, None, None)?;
-        write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &audio, &pg, t.popup)?)?;
-        let dest = place(&t.clip, &name)?;
+        write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &audio, &pg, t.popup, &stream)?)?;
+        let dest = place(&t.clip, &name, stream.ts_rate)?;
         if !types.is_empty() {
             set_stream_types(&dest, &types, PMT_PID, 1 << 22)?;
         }
@@ -870,7 +914,8 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     for (k, m) in p.menus.iter().enumerate() {
         let name = format!("{:05}", p.titles.len() + 1 + k);
         let scan = scanned(&m.clip)?;
-        let (video_format, frame_rate) = codes(m.fps.unwrap_or(fps), p)?;
+        let (video_format, frame_rate) = codes(m.fps.unwrap_or(fps), p, &None)?;
+        let stream = menu_stream(&m.dynamic_range, p);
         let audio = if m.music {
             vec![Track { coding: CODING_AC3, channels: 2, lang: "und".into(), rate: None }]
         } else {
@@ -895,14 +940,14 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         pieces_set(&mut pieces, format!("menu:{}", m.id), Piece {
             clip: name.clone(), video_format, frame_rate, audio: audio.clone(), pg: vec![], marks,
             end: scan.end_pts.div_euclid(2), ig: true, hold: false, still, uo: mask(&m.prohibit),
-            angles: vec![], tail: None, marked: true,
+            angles: vec![], tail: None, marked: true, video: stream.video,
         });
         match loops.iter_mut().find(|(i, _)| *i == m.id) {
             Some(e) => e.1 = (m.still, n_marks - 1),
             None => loops.push((m.id.clone(), (m.still, n_marks - 1))),
         }
-        write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &audio, &[], true)?)?;
-        place(&m.clip, &name)?;
+        write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &audio, &[], true, &stream)?)?;
+        place(&m.clip, &name, stream.ts_rate)?;
     }
     let first = p.titles.len() + p.menus.len() + 1;
     let mut names: Vec<String> = p.link_transitions().into_iter().filter_map(|k| k.0).collect();
@@ -912,15 +957,17 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         let name = format!("{:05}", first + k);
         let src = &p.transitions.iter().find(|(n, _)| n == key).unwrap().1;
         let scan = scanned(src)?;
-        let (video_format, frame_rate) = codes(fps, p)?;
+        let (video_format, frame_rate) = codes(fps, p, &None)?;
+        // (a clip between a menu and what its button starts: of the menu's range)
+        let stream = menu_stream(&p.transition_menus(key)[0].dynamic_range, p);
         let audio = vec![Track { coding: CODING_AC3, channels: 2, lang: "und".into(), rate: None }];
         pieces_set(&mut pieces, key.clone(), Piece {
             clip: name.clone(), video_format, frame_rate, audio: audio.clone(), pg: vec![],
             marks: vec![scan.first_pts.div_euclid(2)], end: scan.end_pts.div_euclid(2), ig: false, hold: false,
-            still: Still::Mode(0), uo: 0, angles: vec![], tail: None, marked: true,
+            still: Still::Mode(0), uo: 0, angles: vec![], tail: None, marked: true, video: stream.video,
         });
-        write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &audio, &[], false)?)?;
-        place(src, &name)?;
+        write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &audio, &[], false, &stream)?)?;
+        place(src, &name, stream.ts_rate)?;
     }
     // the angles' clips, after all the others: each its own clip with the
     // title's streams, over the same span of picture times as angle 1
@@ -937,10 +984,11 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
                                     i + 2, s(scan.first_pts), s(scan.end_pts), s(first_pts), s(end_pts)));
             }
             let piece = pieces_get(&pieces, &t.id)?.clone();
+            let stream = title_stream(t, p);
             write_both(out_dir, &clpi_path(&name),
-                       &clpi(&scan, piece.video_format, piece.frame_rate, &piece.audio, &piece.pg, false)?)?;
+                       &clpi(&scan, piece.video_format, piece.frame_rate, &piece.audio, &piece.pg, false, &stream)?)?;
             let types = audio_stream_types(t, Some(src), None)?;
-            let dest = place(src, &name)?;
+            let dest = place(src, &name, stream.ts_rate)?;
             if !types.is_empty() {
                 set_stream_types(&dest, &types, PMT_PID, 1 << 22)?;
             }
@@ -955,10 +1003,11 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         let name = format!("{k:05}");
         k += 1;
         let scan = scanned(src)?;
-        let (video_format, frame_rate) = codes(t.fps, p)?;
-        write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &key.2, &[], false)?)?;
+        let (video_format, frame_rate) = codes(t.fps, p, &t.video)?;
+        let stream = title_stream(t, p);
+        write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &key.2, &[], false, &stream)?)?;
         let types = audio_stream_types(t, Some(src), Some(tail_audio(t)))?;
-        let dest = place(src, &name)?;
+        let dest = place(src, &name, stream.ts_rate)?;
         if !types.is_empty() {
             set_stream_types(&dest, &types, PMT_PID, 1 << 22)?;
         }
@@ -973,11 +1022,12 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
                     clip: name.clone(), video_format: piece.video_format, frame_rate: piece.frame_rate,
                     audio: key.2.clone(), pg: vec![], marks: vec![first_pts.div_euclid(2)],
                     end: end_pts.div_euclid(2), ig: false, hold: false, still: Still::Mode(0), uo: piece.uo,
-                    angles: vec![], tail: None, marked: false,
+                    angles: vec![], tail: None, marked: false, video: piece.video,
                 }));
             }
         }
     }
+    let version = formats::version(&p.video);
     let nav = Navigation::new(p)?;
     for (n, (kind, ident, end)) in nav.titles.iter().enumerate() {
         let id = match ident {
@@ -1016,22 +1066,23 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
             "menu" => pieces_get(&pieces, &format!("menu:{id}"))?.uo,
             _ => 0,
         };
-        write_both(out_dir, &format!("PLAYLIST/{:05}.mpls", n + 1), &mpls(&items, &marks, whole)?)?;
+        write_both(out_dir, &format!("PLAYLIST/{:05}.mpls", n + 1), &mpls(&items, &marks, whole, version)?)?;
     }
     for (pid, numbers) in &nav.item_playlists {
         for (it, n) in p.playlist(pid).items.iter().zip(numbers) {
             let (items, marks) = parts_items(&[(pieces_get(&pieces, &it.title)?, it.first, it.last)])?;
-            write_both(out_dir, &format!("PLAYLIST/{n:05}.mpls"), &mpls(&items, &marks, 0)?)?;
+            write_both(out_dir, &format!("PLAYLIST/{n:05}.mpls"), &mpls(&items, &marks, 0, version)?)?;
         }
     }
     let first_piece = pieces_get(&pieces, &p.titles[0].id)?;
     let interactive: Vec<i64> = nav.titles.iter().enumerate()
         .filter(|(_, (k, _, _))| *k == "menu").map(|(n, _)| n as i64 + 1).collect();
     let objects: Vec<i64> = (0..nav.titles.len() as i64).collect();
+    let range = formats::dynamic_range_code(p.plays_first()?.dynamic_range()).unwrap_or(0);
     write_both(out_dir, "index.bdmv", &hdmv::index_bdmv(&objects, nav.first_play, nav.top_menu,
                                                        first_piece.video_format, first_piece.frame_rate,
-                                                       &interactive)?)?;
-    write_both(out_dir, "MovieObject.bdmv", &hdmv::movie_objects(&nav.objects(&loops)?)?)?;
+                                                       &interactive, range, version)?)?;
+    write_both(out_dir, "MovieObject.bdmv", &hdmv::movie_objects(&nav.objects(&loops)?, version)?)?;
     Ok(Written {
         titles: nav.titles.len(),
         playlists: (1..=nav.titles.len()).map(|n| format!("{n:05}.mpls")).collect(),

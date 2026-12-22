@@ -22,10 +22,12 @@ def _pad(data, n):
     return data + b"\0" * (-len(data) % n)
 
 
-def index_bdmv(title_objects, first_play, top_menu, video_format, frame_rate, interactive=()):
+def index_bdmv(title_objects, first_play, top_menu, video_format, frame_rate, interactive=(),
+               dynamic_range=0, version=VERSION):
     """title_objects: the movie object of every title (title 1 first);
-    interactive: the titles (1-based) that are menus."""
-    app = _u32(34) + bytes([0, video_format << 4 | frame_rate]) + bytes(32)
+    interactive: the titles (1-based) that are menus; dynamic_range:
+    initial_dynamic_range_type (formats.DYNAMIC_RANGES)."""
+    app = _u32(34) + bytes([dynamic_range, video_format << 4 | frame_rate]) + bytes(32)
 
     def hdmv(obj, playback_type):
         # playback_type 0 = movie, 1 = interactive
@@ -36,7 +38,7 @@ def index_bdmv(title_objects, first_play, top_menu, video_format, frame_rate, in
     for n, obj in enumerate(title_objects, 1):
         body += _u32(1 << 30) + hdmv(obj, int(n in interactive))   # HDMV, access permitted
     index_start = 40 + len(app)
-    return b"INDX" + VERSION + _u32(index_start) + _u32(0) + bytes(24) + app + \
+    return b"INDX" + version + _u32(index_start) + _u32(0) + bytes(24) + app + \
         _u32(len(body)) + body
 
 
@@ -148,11 +150,11 @@ def set_streams(audio=None, subtitle=None):
     return _cmd(0x51, 0xC0, dst, 0, 0x01)
 
 
-def movie_objects(objects):
+def movie_objects(objects, version=VERSION):
     """objects: lists of 12-byte navigation commands."""
     data = b""
     for cmds in objects:
         # resume_intention_flag set: a menu called during playback can resume it
         data += _u16(1 << 15) + _u16(len(cmds)) + b"".join(cmds)
     body = _u32(0) + _u16(len(objects)) + data
-    return b"MOBJ" + VERSION + _u32(0) + bytes(28) + _u32(len(body)) + body
+    return b"MOBJ" + version + _u32(0) + bytes(28) + _u32(len(body)) + body

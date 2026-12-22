@@ -7,11 +7,13 @@ lengths and chapters, and following first play through its navigation
 engine reaches the titles in the right order, the disc is laid out right.
 
 Only used by tests; skipped when libbluray is not installed. The structs
-are those of libbluray 1.x.
+are those of libbluray 1.x. BDMVKIT_LIBBLURAY names another library file
+than the system's (one of 1.5 or newer says a playlist's dynamic range too).
 """
 
 import ctypes
 import ctypes.util
+import os
 
 BD_EVENT_ERROR = 1
 BD_EVENT_ANGLE = 4                # param: the angle playing, 1...N
@@ -32,7 +34,7 @@ OVERLAY_IG, OVERLAY_DRAW, OVERLAY_CLEAR, OVERLAY_WIPE = 1, 3, 2, 4
 BD_EVENT_IDLE = 28
 BD_EVENT_UO_MASK_CHANGED = 33     # param: BLURAY_UO_* bits (0x1 menu call, 0x10 skip next ...)
 
-_CANDIDATES = ("libbluray.so.2", "libbluray.so", "libbluray.2.dylib", "libbluray.dylib",
+_CANDIDATES = ("libbluray.so.4", "libbluray.so.3", "libbluray.so.2", "libbluray.so", "libbluray.2.dylib", "libbluray.dylib",
                "/opt/homebrew/lib/libbluray.dylib", "/usr/local/lib/libbluray.dylib")
 
 u8, u16, u32, u64 = ctypes.c_uint8, ctypes.c_uint16, ctypes.c_uint32, ctypes.c_uint64
@@ -94,7 +96,53 @@ class DiscInfo(ctypes.Structure):
                 ("titles", ctypes.POINTER(ctypes.POINTER(Title))),
                 ("first_play", ctypes.POINTER(Title)), ("top_menu", ctypes.POINTER(Title)),
                 ("num_hdmv_titles", u32), ("num_bdj_titles", u32),
-                ("num_unsupported_titles", u32)]
+                ("num_unsupported_titles", u32),
+                ("bdj_detected", u8), ("bdj_supported", u8), ("libjvm_detected", u8),
+                ("bdj_handled", u8), ("bdj_org_id", ctypes.c_char * 9),
+                ("bdj_disc_id", ctypes.c_char * 33), ("video_format", u8), ("frame_rate", u8),
+                ("content_exist_3D", u8), ("initial_output_mode_preference", u8),
+                ("provider_data", u8 * 32), ("aacs_detected", u8), ("libaacs_detected", u8),
+                ("aacs_handled", u8), ("aacs_error_code", ctypes.c_int),
+                ("aacs_mkbv", ctypes.c_int), ("bdplus_detected", u8), ("libbdplus_detected", u8),
+                ("bdplus_handled", u8), ("bdplus_gen", u8), ("bdplus_date", u32),
+                ("initial_dynamic_range_type", u8)]
+
+
+# clpi_data.h (bd_read_clpi), as far as its programs
+class ClpiTsType(ctypes.Structure):
+    _fields_ = [("validity", u8), ("format_id", ctypes.c_char * 5)]
+
+
+class ClpiClipInfo(ctypes.Structure):
+    _fields_ = [("clip_stream_type", u8), ("application_type", u8), ("is_atc_delta", u8),
+                ("ts_recording_rate", u32), ("num_source_packets", u32),
+                ("ts_type_info", ClpiTsType), ("atc_delta_count", u8),
+                ("atc_delta", ctypes.c_void_p), ("font_count", u8), ("font", ctypes.c_void_p)]
+
+
+class ClpiSeqInfo(ctypes.Structure):
+    _fields_ = [("num_atc_seq", u8), ("atc_seq", ctypes.c_void_p)]
+
+
+class ClpiStream(ctypes.Structure):
+    _fields_ = [("pid", u16), ("coding_type", u8), ("format", u8), ("rate", u8), ("aspect", u8),
+                ("oc_flag", u8), ("char_code", u8), ("lang", ctypes.c_char * 4), ("cr_flag", u8),
+                ("dynamic_range_type", u8), ("color_space", u8), ("hdr_plus_flag", u8),
+                ("isrc", u8 * 12)]
+
+
+class ClpiProg(ctypes.Structure):
+    _fields_ = [("spn_program_sequence_start", u32), ("program_map_pid", u16),
+                ("num_streams", u8), ("num_groups", u8), ("streams", ctypes.POINTER(ClpiStream))]
+
+
+class ClpiProgInfo(ctypes.Structure):
+    _fields_ = [("num_prog", u8), ("progs", ctypes.POINTER(ClpiProg))]
+
+
+class Clpi(ctypes.Structure):
+    _fields_ = [("type_indicator", u32), ("type_indicator2", u32), ("starts", u32 * 5),
+                ("clip", ClpiClipInfo), ("sequence", ClpiSeqInfo), ("program", ClpiProgInfo)]
 
 
 class Event(ctypes.Structure):
@@ -119,7 +167,8 @@ OVERLAY_PROC = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.POINTER(Overlay))
 
 
 def load_library():
-    names = [n for n in (ctypes.util.find_library("bluray"),) if n] + list(_CANDIDATES)
+    names = [n for n in (os.environ.get("BDMVKIT_LIBBLURAY"), ctypes.util.find_library("bluray"))
+             if n] + list(_CANDIDATES)
     for n in names:
         try:
             lib = ctypes.CDLL(n)
@@ -128,7 +177,12 @@ def load_library():
         P = ctypes.c_void_p
         version = [ctypes.c_int() for _ in range(3)]
         lib.bd_get_version(*(ctypes.byref(v) for v in version))
-        TitleInfo = structs(tuple(v.value for v in version) >= (1, 5, 0))
+        # (1.5.0's playlists say their pictures' dynamic range and colour space)
+        lib.v15 = tuple(v.value for v in version) >= (1, 5, 0)
+        TitleInfo = structs(lib.v15)
+        lib.bd_read_clpi.restype = ctypes.POINTER(Clpi)
+        lib.bd_read_clpi.argtypes = [ctypes.c_char_p]
+        lib.bd_free_clpi.argtypes = [ctypes.POINTER(Clpi)]
         lib.bd_open.restype, lib.bd_open.argtypes = P, [ctypes.c_char_p, ctypes.c_char_p]
         lib.bd_close.argtypes = [P]
         lib.bd_get_disc_info.restype = ctypes.POINTER(DiscInfo)
@@ -171,6 +225,22 @@ def load_library():
     return None
 
 
+def clip_information(lib, path):
+    """What bd_read_clpi says of a .clpi: its transport rate (bytes/s) and its
+    video stream as (coding, format, rate, dynamic range, colour space,
+    cr_flag, hdr_plus_flag)."""
+    p = lib.bd_read_clpi(path.encode())
+    if not p:
+        raise RuntimeError(f"libbluray cannot read {path}")
+    c = p.contents
+    video = [(s.coding_type, s.format, s.rate, s.dynamic_range_type, s.color_space, s.cr_flag,
+              s.hdr_plus_flag)
+             for s in c.program.progs[0].streams[:c.program.progs[0].num_streams] if s.pid == 0x1011]
+    out = {"ts_rate": c.clip.ts_recording_rate, "video": video[0]}
+    lib.bd_free_clpi(p)
+    return out
+
+
 class Disc:
     """An opened BDMV folder (or image)."""
 
@@ -195,7 +265,8 @@ class Disc:
         d = self.lib.bd_get_disc_info(self.bd).contents
         return {"bluray": bool(d.bluray_detected), "titles": d.num_titles,
                 "hdmv_titles": d.num_hdmv_titles, "first_play": bool(d.first_play_supported),
-                "top_menu": bool(d.top_menu_supported)}
+                "top_menu": bool(d.top_menu_supported),
+                "video": (d.video_format, d.frame_rate, d.initial_dynamic_range_type)}
 
     def playlist(self, n):
         """Length (s), chapter starts (s) and streams of playlist n (xxxxx.mpls)."""
@@ -217,6 +288,10 @@ class Disc:
                "audio_rate": [clip.audio_streams[i].rate for i in range(clip.audio_stream_count)],
                "pg": [(clip.pg_streams[i].coding_type, clip.pg_streams[i].lang.decode())
                       for i in range(clip.pg_stream_count)]}
+        if self.lib.v15:
+            v = clip.video_streams[0]
+            out["colours"] = (v.dynamic_range_type, v.color_space, v.cr_flag, v.hdr_plus_flag)
+            out["sdr_conversion_notification_flag"] = t.sdr_conversion_notification_flag
         self.lib.bd_free_title_info(p)
         return out
 
