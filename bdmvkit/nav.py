@@ -11,16 +11,18 @@ The general registers the commands keep their state in are the *_REG
 numbers below.
 """
 
+import bisect
 import dataclasses
 import math
 import os
 import shutil
 
-from .clip import clpi
+from .clip import clpi, read_clpi
+from .cut import check_sequences, check_size, key_time
 from .errors import BdmvError
 from . import formats
-from .formats import (AUDIO_PID, CODING_AC3, CODING_HEVC, DTS_CODINGS, H264, VIDEO_PID,
-                      video_codes, video_stream)
+from .formats import (AUDIO_PID, CODING_AC3, CODING_HEVC, DTS_CODINGS, H264, VERSION_2160,
+                      VIDEO_PID, video_codes, video_stream)
 from .hdmv import (add, goto, if_at_least, if_equal, if_not_equal, index_bdmv, jump_object,
                    jump_title, jump_title_reg, move, movie_objects, play_pl, play_pl_mark, resume,
                    rnd, set_button, set_streams, set_subtitles)
@@ -82,6 +84,10 @@ class Piece:
     tail: object = None   # the Piece played after it (with_tail)
     marked: bool = True   # its chapters are marks of the playlist (a tail's are not)
     video: object = H264  # formats.VideoStream: the clip's coding and colours
+    ready: list = dataclasses.field(default_factory=list)    # a title of clips used as they are:
+    # ((clip name, program.ReadyPiece) of each; `marks` are then on the time
+    # line of the one that `places` names, 0 the first)
+    places: list = dataclasses.field(default_factory=list)
 
     def item(self, first=1, last=None):
         """PlayItem covering chapters first..last (1-based, inclusive)."""
@@ -92,6 +98,26 @@ class Piece:
         if self.video != H264:
             return item + (self.angles, self.video)
         return item + (self.angles,) if self.angles else item
+
+    def items(self, first=1, last=None):
+        """[(play item, the marks in it)] of chapters first..last."""
+        if not self.ready:
+            item = self.item(first, last)
+            return [(item, [m for m in self.marks if self.marked and item[1] <= m < item[2]])]
+        a, start = self.places[first - 1], self.marks[first - 1]
+        b, stop = (self.places[last], self.marks[last]) if last and last < len(self.marks) else \
+            (len(self.ready) - 1, self.end)
+        out = []
+        for k in range(a, b + 1):
+            name, piece = self.ready[k]
+            begin = start if k == a else piece.first
+            end = stop if k == b else piece.end
+            if begin < end:             # (a chapter may start with a clip, and the one before end there)
+                # (joined as it says only to the clip before it, played to its end)
+                out.append(((name, begin, end, self.video_format, self.frame_rate, [], [], False, 0, self.uo,
+                             (), self.video, piece.streams, piece.connection if k > a else 1),
+                            [m for p, m in zip(self.places, self.marks) if p == k and begin <= m < end]))
+        return out
 
 
 class Navigation:
@@ -316,12 +342,12 @@ def parts_items(parts):
                 split.append((piece, first, last))
         parts = split
     items, marks = [], []
-    for k, (piece, first, last) in enumerate(parts):
-        item = piece.item(first, last)
-        if piece.hold:
-            item = item[:8] + (2,) + item[9:]
-        items.append(item)
-        marks += [(k, m) for m in piece.marks if piece.marked and item[1] <= m < item[2]]
+    for piece, first, last in parts:
+        for item, inside in piece.items(first, last):
+            if piece.hold:
+                item = item[:8] + (2,) + item[9:]
+            marks += [(len(items), m) for m in inside]
+            items.append(item)
     return items, marks
 
 
@@ -372,19 +398,25 @@ def write_program(program, out_dir, move=True):
     "playlists", "chapters"}."""
     program.check()
     p = program
-    fps = p.fps or p.titles[0].fps
+    infos = {t.id: _ready_infos(t, p.video) for t in p.titles if t.ready}
+    fps = p.fps or _ready_rate(p.titles[0]) or p.titles[0].fps
     # a clip used more than once is copied for all but its last use (moved
     # then, with `move`), and not moved at all when one use is in place
     tails = {}                    # (clip, its streams): the first title with it
     for t in p.titles:
         if t.tail:
             tails.setdefault(_tail_key(t, p), t)
-    sources = [t.clip for t in p.titles] + [m.clip for m in p.menus] + \
+    sources = [t.clip for t in p.titles if not t.ready] + [m.clip for m in p.menus] + \
         [p.transitions[key] for key in sorted({key[0] for key in p.link_transitions})] + \
         [a for t in p.titles for a in t.angles] + [t.tail for t in tails.values()]
     if p.video == "2160":
         for src in sources:
             _check_hevc(src)
+    # (a clip used as it is that several pieces play is on the disc once)
+    pieces_ready = [r for t in p.titles for r in t.ready]
+    slots = len(sources) + len(pieces_ready)
+    sources += [path for path, _ in dict.fromkeys(_ready_key(r) for r in pieces_ready)]
+    ready_marks = {t.id: _ready_marks(t, infos[t.id]) for t in p.titles if t.ready}
     for d in DIRS:
         os.makedirs(os.path.join(out_dir, d), exist_ok=True)
     version, disc_ts_rate = formats.version(p.video), formats.ts_rate(p.video)
@@ -392,9 +424,9 @@ def write_program(program, out_dir, move=True):
     for src in sources:
         uses[os.path.abspath(src)] = uses.get(os.path.abspath(src), 0) + 1
     in_place = {os.path.abspath(os.path.join(out_dir, "BDMV", "STREAM", f"{k:05d}.m2ts"))
-                for k in range(1, len(sources) + 1)}
+                for k in range(1, slots + 1)}
 
-    def clip(src, name, ts_rate=disc_ts_rate):
+    def clip(src, name, ts_rate=disc_ts_rate, fill=True):
         dest = os.path.join(out_dir, "BDMV", "STREAM", f"{name}.m2ts")
         full = os.path.abspath(src)
         uses[full] -= 1
@@ -403,8 +435,21 @@ def write_program(program, out_dir, move=True):
                 shutil.move(src, dest)
             else:
                 shutil.copyfile(src, dest)
-        fill_last_unit(dest, ts_rate)
+        if fill:
+            fill_last_unit(dest, ts_rate)
         return dest
+
+    ready_names = {}              # _ready_key -> clip name
+
+    def ready_clip(piece, name):
+        """The name of the ready clip `piece` on the disc: that of the first
+        use of it, else `name`, under which it is then written."""
+        key = _ready_key(piece)
+        if key not in ready_names:
+            ready_names[key] = name
+            _write(out_dir, os.path.join("CLIPINF", f"{name}.clpi"), piece.clpi)
+            clip(piece.clip, name, fill=False)
+        return ready_names[key]
 
     def scanned(src):
         """The clip's scan, with the null packets clip() fills its last unit with."""
@@ -414,6 +459,13 @@ def write_program(program, out_dir, move=True):
     pieces, chapters, spans = {}, [], {}
     for n, t in enumerate(p.titles, 1):
         name = f"{n:05d}"
+        if t.ready:
+            places, marks = ready_marks[t.id]
+            video = _ready_video(t.ready[0])
+            pieces[t.id] = Piece(ready_clip(t.ready[0], name), video[1] >> 4, video[1] & 15, [], [], marks,
+                                 t.ready[-1].end, uo=mask(t.prohibit), places=places)
+            chapters.append(len(marks))
+            continue
         scan = scanned(t.clip)
         spans[t.id] = (scan.first_pts, scan.end_pts)
         video_format, frame_rate = _codes(t.fps, p, t.video)
@@ -485,7 +537,7 @@ def write_program(program, out_dir, move=True):
     k = first + len({key[0] for key in p.link_transitions})
     for t in p.titles:
         piece = pieces[t.id]
-        first_pts, end_pts = spans[t.id]
+        first_pts, end_pts = spans.get(t.id, (0, 0))
         for n, src in enumerate(t.angles, 2):
             name = f"{k:05d}"
             k += 1
@@ -524,9 +576,15 @@ def write_program(program, out_dir, move=True):
     for t in p.titles:
         if t.tail:
             key, piece = _tail_key(t, p), pieces[t.id]
-            piece.tail = Piece(names[key], piece.video_format, piece.frame_rate, list(key[2]), [],
-                               [spans[key][0] // 2], spans[key][1] // 2, uo=piece.uo, marked=False,
-                               video=piece.video)
+            piece.tail = Piece(names[key], *key[1], list(key[2]), [], [spans[key][0] // 2],
+                               spans[key][1] // 2, uo=piece.uo, marked=False, video=key[3])
+    # the second and later clips of titles made of ready ones, after the tails
+    for t in p.titles:
+        for r in t.ready:
+            name = ready_clip(r, f"{k:05d}")
+            if name == f"{k:05d}":
+                k += 1
+            pieces[t.id].ready.append((name, r))
     nav = Navigation(p)
     for n, (kind, ident, end) in enumerate(nav.titles, 1):
         parts = _parts(p, nav, kind, ident, pieces)
@@ -549,12 +607,110 @@ def write_program(program, out_dir, move=True):
     _write(out_dir, "index.bdmv", index_bdmv(list(range(len(nav.titles))), nav.first_play,
                                              nav.top_menu, first_piece.video_format,
                                              first_piece.frame_rate, interactive,
-                                             formats.DYNAMIC_RANGES[p.plays_first.dynamic_range],
+                                             _first_range(p.plays_first),
                                              version))
     _write(out_dir, "MovieObject.bdmv", movie_objects(nav.objects(loops), version))
     return {"titles": len(nav.titles),
             "playlists": [f"{n:05d}.mpls" for n in range(1, len(nav.titles) + 1)],
             "chapters": chapters}
+
+
+def _first_range(played):
+    """The dynamic range code of the title or menu the disc starts with."""
+    if getattr(played, "ready", None):
+        return _ready_video(played.ready[0])[2] >> 4
+    return formats.DYNAMIC_RANGES[played.dynamic_range]
+
+
+def _ready_key(piece):
+    """What makes two ready clips the same clip on the disc."""
+    return os.path.abspath(piece.clip), piece.clpi
+
+
+def _ready_video(piece):
+    return next(s.attributes for s in piece.streams if s.kind == "video")
+
+
+def _ready_rate(title):
+    """The rate of a title's ready clips, or None."""
+    return formats.RATES.get(_ready_video(title.ready[0])[1] & 15) if title.ready else None
+
+
+def check_ready(piece, video="1080"):
+    """Whether the ReadyPiece `piece` can go as it is on a disc of the kind
+    `video`: its clip.ClipInfo, or a BdmvError that says why not. (What it is
+    made of is checked against its clip information, and that against the
+    clip; the clip itself is not read through.)"""
+    info, path = read_clpi(piece.clpi), piece.clip
+    check_size(path, info)
+    if missing_packets(info.packets):
+        raise BdmvError(f"{path} does not end on a whole aligned unit (32 packets), as a clip on a disc "
+                        "must; cut_clip over all of it makes one that does")
+    check_sequences(path, info)
+    if not info.start <= piece.first < piece.end <= info.end:
+        raise BdmvError(f"{path}: from {piece.first} to {piece.end} (45 kHz) is not within the clip, which "
+                        f"goes from {info.start} to {info.end}")
+    uhd, version = video == "2160", info.version.decode("ascii")
+    if (info.version == VERSION_2160) != uhd:
+        raise BdmvError(f"{path}: its clip information is of version {version}; a clip of a disc of "
+                        + ("2160 lines has version 0300" if uhd else "2160 lines cannot go on one of "
+                           f"{video} as it is"))
+    have = {s.pid: s for s in info.streams}
+    for s in piece.streams:
+        if s.pid not in have:
+            raise BdmvError(f"{path}: it has no stream {s.pid:#06x}")
+        if have[s.pid].attributes[0] != s.attributes[0]:
+            raise BdmvError(f"{path}: stream {s.pid:#06x} is of type {have[s.pid].attributes[0]:#04x}, not "
+                            f"{s.attributes[0]:#04x}")
+        if s.kind == "video" and ((s.attributes[0] == CODING_HEVC) != uhd or
+                                  (s.attributes[1] >> 4 == formats.FORMATS_2160[(24, 1)][0]) != uhd):
+            raise BdmvError(f"{path}: its video (type {s.attributes[0]:#04x}, format {s.attributes[1] >> 4}) "
+                            f"cannot be on a disc of {video}")
+    with open(path, "rb") as f:
+        for _, spn, _ in (info.entries[0], info.entries[-1]):
+            key_time(f, spn, path)
+    return info
+
+
+def _ready_infos(title, video):
+    out = []
+    for k, piece in enumerate(title.ready, 1):
+        try:
+            out.append(check_ready(piece, video))
+        except BdmvError as e:
+            raise BdmvError(f"title {title.id!r}, ready clip {k}: {e.message}") from e
+    return out
+
+
+def _ready_marks(title, infos):
+    """The chapters of a title of ready clips: (which clip each is in, its
+    time there in 45 kHz), each on the key frame nearest to it or where a clip
+    starts to play, the first at the start of the title."""
+    places, marks = [0], [title.ready[0].first]
+    for t in sorted(c for c in title.chapters if c > 0):
+        # `want`: 90 kHz, on the time line of the clip it falls in
+        k, want = 0, round(t * 90000)
+        while k + 1 < len(title.ready) and want >= 2 * (title.ready[k].end - title.ready[k].first):
+            want -= 2 * (title.ready[k].end - title.ready[k].first)
+            k += 1
+        piece, info = title.ready[k], infos[k]
+        want += 2 * piece.first
+        near = [(k, piece.first, 2 * piece.first)]
+        # (an entry leaves out the low bits of its time: the nearest key frame
+        # is one of the two entries before it or the one after)
+        i = bisect.bisect_right([e[0] for e in info.entries], want)
+        with open(piece.clip, "rb") as f:
+            for _, spn, _ in info.entries[max(0, i - 2):i + 1]:
+                pts = key_time(f, spn, piece.clip)
+                if piece.first < pts // 2 < piece.end:
+                    near.append((k, pts // 2, pts))
+        if k + 1 < len(title.ready):
+            near.append((k + 1, title.ready[k + 1].first, 2 * piece.end))
+        place, mark, _ = min(near, key=lambda n: abs(n[2] - want))
+        if (place, mark) > (places[-1], marks[-1]):
+            places.append(place)
+            marks.append(mark)
+    return places, marks
 
 
 def _check_hevc(clip):

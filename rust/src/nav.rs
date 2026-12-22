@@ -2,15 +2,17 @@
 //! Blu-ray titles, the movie objects that play them, and the HDMV commands
 //! every action turns into (bdmvkit/nav.py).
 
-use crate::clip::{clpi, Stream};
+use crate::clip::{clpi, read_clpi, ClipInfo, Stream};
+use crate::cut::{check_sequences, check_size, key_time};
 use crate::errors::{bdmv, os_error, uncaught, Result};
 use crate::formats::{self, video_codes, video_stream, Fps, VideoStream, AUDIO_PID, CODING_AC3, CODING_HEVC, DTS_CODINGS,
-                     PMT_PID, VIDEO_PID};
+                     PMT_PID, VERSION_2160, VIDEO_PID};
 use crate::hdmv::{self, add, goto, if_at_least, if_equal, if_not_equal, jump_object, jump_title, jump_title_reg, move_,
                   play_pl, play_pl_mark, resume, rnd, set_button, set_streams, set_subtitles, Cmd};
 use crate::m2ts::{fill_last_unit, missing_packets, scan_m2ts, set_stream_types, stream_pids, ClipScan};
 use crate::playlist::{mpls, Item, Still, Track};
-use crate::program::{parse_action, transition_key, truthy, Arg, Audio, Menu, Playlist, Program, Title, TransitionKey};
+use crate::program::{parse_action, transition_key, truthy, Arg, Audio, Menu, Played, Playlist, Program, ReadyPiece, Title,
+                     TransitionKey};
 use crate::py::{self, repr_str, Num};
 use crate::uops::mask;
 
@@ -211,6 +213,11 @@ pub struct Piece {
     pub marked: bool,
     /// the clip's coding and colours
     pub video: VideoStream,
+    /// a title of clips used as they are: (clip name, ReadyPiece) of each
+    /// (`marks` are then on the time line of the one that `places` names, 0
+    /// the first)
+    pub ready: Vec<(String, ReadyPiece)>,
+    pub places: Vec<usize>,
 }
 
 /// list[i], with Python's negative indices and IndexError.
@@ -243,7 +250,42 @@ impl Piece {
             uo: self.uo,
             angles: self.angles.clone(),
             video: self.video,
+            streams: vec![],
+            connection: 1,
         })
+    }
+
+    /// [(play item, the marks in it)] of chapters first..last.
+    pub fn items(&self, first: i64, last: Option<i64>) -> Result<Vec<(Item, Vec<i64>)>> {
+        let inside = |item: &Item, m: i64| item.in_time <= m && m < item.out_time;
+        if self.ready.is_empty() {
+            let item = self.item(first, last)?;
+            let marks = self.marks.iter().copied().filter(|&m| self.marked && inside(&item, m)).collect();
+            return Ok(vec![(item, marks)]);
+        }
+        let whole = self.item(first, last)?;
+        let a = self.places[(first - 1).rem_euclid(self.places.len() as i64) as usize];
+        let b = match last {
+            Some(l) if l != 0 && l < self.marks.len() as i64 => self.places[l as usize],
+            _ => self.ready.len() - 1,
+        };
+        let mut out = Vec::new();
+        for (k, (name, piece)) in self.ready.iter().enumerate().take(b + 1).skip(a) {
+            let mut item = whole.clone();
+            item.clip = name.clone();
+            item.in_time = if k == a { whole.in_time } else { piece.first };
+            item.out_time = if k == b { whole.out_time } else { piece.end };
+            item.streams = piece.streams.clone();
+            // (joined as it says only to the clip before it, played to its end)
+            item.connection = if k > a { piece.connection } else { 1 };
+            // (a chapter may start with a clip, and the one before end there)
+            if item.in_time < item.out_time {
+                let marks = self.places.iter().zip(&self.marks).filter(|(p, m)| **p == k && inside(&item, **m))
+                    .map(|(_, m)| *m).collect();
+                out.push((item, marks));
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -270,17 +312,14 @@ pub fn parts_items(parts: &[(&Piece, i64, Option<i64>)]) -> Result<(Vec<Item>, V
     }
     let mut items = Vec::new();
     let mut marks = Vec::new();
-    for (k, &(piece, first, last)) in split.iter().enumerate() {
-        let mut item = piece.item(first, last)?;
-        if piece.hold {
-            item.still = Still::Mode(2);
-        }
-        for &m in &piece.marks {
-            if piece.marked && item.in_time <= m && m < item.out_time {
-                marks.push((k as i64, m));
+    for (piece, first, last) in split {
+        for (mut item, inside) in piece.items(first, last)? {
+            if piece.hold {
+                item.still = Still::Mode(2);
             }
+            marks.extend(inside.into_iter().map(|m| (items.len() as i64, m)));
+            items.push(item);
         }
-        items.push(item);
     }
     Ok((items, marks))
 }
@@ -737,6 +776,121 @@ fn check_hevc(clip: &str) -> Result<()> {
     bdmv(format!("{clip}: a disc of 2160 lines needs HEVC (stream type {CODING_HEVC:#04x}), and this clip has {what}"))
 }
 
+/// The dynamic range code of the title or menu the disc starts with.
+fn first_range(played: &Played) -> i64 {
+    match played {
+        Played::Title(t) if !t.ready.is_empty() => ready_video(&t.ready[0])[2] as i64 >> 4,
+        played => formats::dynamic_range_code(played.dynamic_range()).unwrap_or(0),
+    }
+}
+
+/// What makes two ready clips the same clip on the disc.
+fn ready_key(piece: &ReadyPiece) -> (String, &[u8]) {
+    (abspath(&piece.clip), &piece.clpi)
+}
+
+/// The attributes of a checked ready clip's video.
+fn ready_video(piece: &ReadyPiece) -> &[u8] {
+    &piece.streams.iter().find(|s| s.kind() == Some("video")).expect("its video is listed").attributes
+}
+
+/// The rate of a title's ready clips, or None.
+fn ready_rate(title: &Title) -> Option<Fps> {
+    formats::rate_of(ready_video(title.ready.first()?)[1] as i64 & 15)
+}
+
+/// nav.check_ready: whether the ReadyPiece can go as it is on a disc of the
+/// kind `video`: its ClipInfo, or an error that says why not. (What it is
+/// made of is checked against its clip information, and that against the
+/// clip; the clip itself is not read through.)
+pub fn check_ready(piece: &ReadyPiece, video: &str) -> Result<ClipInfo> {
+    let (info, path) = (read_clpi(&piece.clpi)?, &piece.clip);
+    check_size(path, &info)?;
+    if missing_packets(info.packets) != 0 {
+        return bdmv(format!("{path} does not end on a whole aligned unit (32 packets), as a clip on a disc must; \
+                             cut_clip over all of it makes one that does"));
+    }
+    check_sequences(path, &info)?;
+    if !(info.start <= piece.first && piece.first < piece.end && piece.end <= info.end) {
+        return bdmv(format!("{path}: from {} to {} (45 kHz) is not within the clip, which goes from {} to {}",
+                            piece.first, piece.end, info.start, info.end));
+    }
+    let uhd = video == "2160";
+    if (info.version == VERSION_2160) != uhd {
+        let why = if uhd { "2160 lines has version 0300".to_string() }
+                  else { format!("2160 lines cannot go on one of {video} as it is") };
+        return bdmv(format!("{path}: its clip information is of version {}; a clip of a disc of {why}",
+                            String::from_utf8_lossy(&info.version)));
+    }
+    for s in &piece.streams {
+        let Some(have) = info.streams.iter().rfind(|h| h.pid == s.pid) else {
+            return bdmv(format!("{path}: it has no stream {:#06x}", s.pid));
+        };
+        let coding = s.attributes[0];
+        if have.attributes[0] != coding {
+            return bdmv(format!("{path}: stream {:#06x} is of type {:#04x}, not {coding:#04x}", s.pid,
+                                have.attributes[0]));
+        }
+        let format = s.attributes[1] >> 4;
+        if s.kind() == Some("video") && ((coding as i64 == CODING_HEVC) != uhd || (format == 8) != uhd) {
+            return bdmv(format!("{path}: its video (type {coding:#04x}, format {format}) cannot be on a disc of \
+                                 {video}"));
+        }
+    }
+    let mut f = crate::errors::open(path)?;
+    for e in [info.entries[0], info.entries[info.entries.len() - 1]] {
+        key_time(&mut f, e.1, path)?;
+    }
+    Ok(info)
+}
+
+fn ready_infos(title: &Title, video: &str) -> Result<Vec<ClipInfo>> {
+    title.ready.iter().enumerate().map(|(k, piece)| match check_ready(piece, video) {
+        Err(crate::errors::Error::Bdmv(m)) => bdmv(format!("title {}, ready clip {}: {m}", repr_str(&title.id), k + 1)),
+        r => r,
+    }).collect()
+}
+
+/// nav._ready_marks: the chapters of a title of ready clips: (which clip each
+/// is in, its time there in 45 kHz), each on the key frame nearest to it or
+/// where a clip starts to play, the first at the start of the title.
+fn ready_marks(title: &Title, infos: &[ClipInfo]) -> Result<(Vec<usize>, Vec<i64>)> {
+    let (mut places, mut marks) = (vec![0], vec![title.ready[0].first]);
+    let mut later: Vec<Num> = title.chapters.iter().copied().filter(|c| c.f() > 0.0).collect();
+    later.sort_by(|a, b| a.f().partial_cmp(&b.f()).unwrap_or(std::cmp::Ordering::Equal));
+    for t in later {
+        // `want`: 90 kHz, on the time line of the clip it falls in
+        let (mut k, mut want) = (0, ticks(t)?);
+        while k + 1 < title.ready.len() && want >= 2 * (title.ready[k].end - title.ready[k].first) {
+            want -= 2 * (title.ready[k].end - title.ready[k].first);
+            k += 1;
+        }
+        let (piece, info) = (&title.ready[k], &infos[k]);
+        want += 2 * piece.first;
+        let mut near = vec![(k, piece.first, 2 * piece.first)];
+        // (an entry leaves out the low bits of its time: the nearest key frame
+        // is one of the two entries before it or the one after)
+        let i = info.entries.partition_point(|e| e.0 <= want);
+        let mut f = crate::errors::open(&piece.clip)?;
+        for e in &info.entries[i.saturating_sub(2)..(i + 1).min(info.entries.len())] {
+            let pts = key_time(&mut f, e.1, &piece.clip)?;
+            if piece.first < pts.div_euclid(2) && pts.div_euclid(2) < piece.end {
+                near.push((k, pts.div_euclid(2), pts));
+            }
+        }
+        if let Some(next) = title.ready.get(k + 1) {
+            near.push((k + 1, next.first, 2 * piece.end));
+        }
+        // (min_by_key: the first of equals)
+        let &(place, mark, _) = near.iter().min_by_key(|n| (n.2 - want).abs()).expect("the piece's start is one");
+        if (place, mark) > (places[places.len() - 1], marks[marks.len() - 1]) {
+            places.push(place);
+            marks.push(mark);
+        }
+    }
+    Ok((places, marks))
+}
+
 fn tail_audio(title: &Title) -> &[Audio] {
     title.tail_audio.as_deref().unwrap_or(&title.audio)
 }
@@ -800,7 +954,8 @@ fn pieces_set(pieces: &mut Vec<(String, Piece)>, key: String, piece: Piece) {
 /// go into BDMV/STREAM (moved, or copied when `move_clips` is false).
 pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Written> {
     p.check()?;
-    let fps = p.fps.unwrap_or(p.titles[0].fps);
+    let infos: Vec<Vec<ClipInfo>> = p.titles.iter().map(|t| ready_infos(t, &p.video)).collect::<Result<_>>()?;
+    let fps = p.fps.or_else(|| ready_rate(&p.titles[0])).unwrap_or(p.titles[0].fps);
     let stream = |name: &str| join(&join(&join(out_dir, "BDMV"), "STREAM"), &format!("{name}.m2ts"));
     // each clip played after a title, with the first title that has it
     let mut tails: Vec<(TailKey, &Title, &str)> = Vec::new();
@@ -817,7 +972,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     let mut transition_names: Vec<String> = p.link_transitions().into_iter().filter_map(|k| k.0).collect();
     transition_names.sort();
     transition_names.dedup();
-    let mut sources: Vec<&str> = p.titles.iter().map(|t| t.clip.as_str()).collect();
+    let mut sources: Vec<&str> = p.titles.iter().filter(|t| t.ready.is_empty()).map(|t| t.clip.as_str()).collect();
     sources.extend(p.menus.iter().map(|m| m.clip.as_str()));
     for key in &transition_names {
         sources.push(&p.transitions.iter().find(|(n, _)| n == key).unwrap().1);
@@ -829,13 +984,27 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
             check_hevc(src)?;
         }
     }
+    // (a clip used as it is that several pieces play is on the disc once)
+    let mut keys: Vec<(String, &[u8])> = Vec::new();
+    let mut slots = sources.len();
+    for piece in p.titles.iter().flat_map(|t| &t.ready) {
+        slots += 1;
+        if !keys.contains(&ready_key(piece)) {
+            keys.push(ready_key(piece));
+        }
+    }
+    let mut ready_at = Vec::new();
+    for t in &p.titles {
+        ready_at.push(if t.ready.is_empty() { None } else { Some(ready_marks(t, &infos[ready_at.len()])?) });
+    }
     for d in DIRS {
         makedirs(&join(out_dir, d))?;
     }
-    let sources: Vec<String> = sources.into_iter().map(abspath).collect();
-    let in_place: Vec<String> = (1..=sources.len()).map(|k| abspath(&stream(&format!("{k:05}")))).collect();
+    let mut sources: Vec<String> = sources.into_iter().map(abspath).collect();
+    sources.extend(keys.into_iter().map(|(path, _)| path));
+    let in_place: Vec<String> = (1..=slots).map(|k| abspath(&stream(&format!("{k:05}")))).collect();
     let uses = std::cell::RefCell::new(sources);
-    let place = |src: &str, name: &str, ts_rate: i64| -> Result<String> {
+    let put = |src: &str, name: &str| -> Result<String> {
         let dest = stream(name);
         let full = abspath(src);
         let mut uses = uses.borrow_mut();
@@ -849,6 +1018,10 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
                 copyfile(src, &dest)?
             }
         }
+        Ok(dest)
+    };
+    let place = |src: &str, name: &str, ts_rate: i64| -> Result<String> {
+        let dest = put(src, name)?;
         fill_last_unit(&dest, ts_rate)?;
         Ok(dest)
     };
@@ -859,11 +1032,35 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         Ok(scan)
     };
     let clpi_path = |name: &str| format!("CLIPINF/{name}.clpi");
+    // the name of a ready clip on the disc: that of the first use of it, else
+    // `name`, under which it is then written
+    let mut ready_names: Vec<((String, Vec<u8>), String)> = Vec::new();
+    let mut ready_clip = |piece: &ReadyPiece, name: &str| -> Result<String> {
+        if let Some((_, n)) = ready_names.iter().find(|(k, _)| k.0 == abspath(&piece.clip) && k.1 == piece.clpi) {
+            return Ok(n.clone());
+        }
+        ready_names.push(((abspath(&piece.clip), piece.clpi.clone()), name.to_string()));
+        write_both(out_dir, &clpi_path(name), &piece.clpi)?;
+        put(&piece.clip, name)?;
+        Ok(name.to_string())
+    };
     let mut pieces: Vec<(String, Piece)> = Vec::new();
     let mut chapters = Vec::new();
     let mut spans: Vec<(i64, i64)> = Vec::new();
     for (n, t) in p.titles.iter().enumerate() {
         let name = format!("{:05}", n + 1);
+        if let Some((places, marks)) = ready_at[n].take() {
+            let codes = ready_video(&t.ready[0])[1] as i64;
+            chapters.push(marks.len());
+            spans.push((0, 0));
+            pieces_set(&mut pieces, t.id.clone(), Piece {
+                clip: ready_clip(&t.ready[0], &name)?, video_format: codes >> 4, frame_rate: codes & 15, audio: vec![],
+                pg: vec![], marks, end: t.ready[t.ready.len() - 1].end, ig: false, hold: false, still: Still::Mode(0),
+                uo: mask(&t.prohibit), angles: vec![], tail: None, marked: true, video: formats::H264, ready: vec![],
+                places,
+            });
+            continue;
+        }
         let scan = scanned(&t.clip)?;
         spans.push((scan.first_pts, scan.end_pts));
         let (video_format, frame_rate) = codes(t.fps, p, &t.video)?;
@@ -878,7 +1075,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         pieces_set(&mut pieces, t.id.clone(), Piece {
             clip: name.clone(), video_format, frame_rate, audio: audio.clone(), pg: pg.clone(), marks,
             end: scan.end_pts.div_euclid(2), ig: t.popup, hold: t.hold, still: Still::Mode(0), uo: mask(&names),
-            angles: vec![], tail: None, marked: true, video: stream.video,
+            angles: vec![], tail: None, marked: true, video: stream.video, ready: vec![], places: vec![],
         });
         let types = audio_stream_types(t, None, None)?;
         write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &audio, &pg, t.popup, &stream)?)?;
@@ -940,7 +1137,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         pieces_set(&mut pieces, format!("menu:{}", m.id), Piece {
             clip: name.clone(), video_format, frame_rate, audio: audio.clone(), pg: vec![], marks,
             end: scan.end_pts.div_euclid(2), ig: true, hold: false, still, uo: mask(&m.prohibit),
-            angles: vec![], tail: None, marked: true, video: stream.video,
+            angles: vec![], tail: None, marked: true, video: stream.video, ready: vec![], places: vec![],
         });
         match loops.iter_mut().find(|(i, _)| *i == m.id) {
             Some(e) => e.1 = (m.still, n_marks - 1),
@@ -964,7 +1161,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         pieces_set(&mut pieces, key.clone(), Piece {
             clip: name.clone(), video_format, frame_rate, audio: audio.clone(), pg: vec![],
             marks: vec![scan.first_pts.div_euclid(2)], end: scan.end_pts.div_euclid(2), ig: false, hold: false,
-            still: Still::Mode(0), uo: 0, angles: vec![], tail: None, marked: true, video: stream.video,
+            still: Still::Mode(0), uo: 0, angles: vec![], tail: None, marked: true, video: stream.video, ready: vec![], places: vec![],
         });
         write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &audio, &[], false, &stream)?)?;
         place(src, &name, stream.ts_rate)?;
@@ -1019,11 +1216,24 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
             let (name, first_pts, end_pts) = &placed[tails.iter().position(|(x, ..)| *x == key).unwrap()];
             if let Some((_, piece)) = pieces.iter_mut().find(|(id, _)| *id == t.id) {
                 piece.tail = Some(Box::new(Piece {
-                    clip: name.clone(), video_format: piece.video_format, frame_rate: piece.frame_rate,
+                    clip: name.clone(), video_format: key.1.0, frame_rate: key.1.1,
                     audio: key.2.clone(), pg: vec![], marks: vec![first_pts.div_euclid(2)],
                     end: end_pts.div_euclid(2), ig: false, hold: false, still: Still::Mode(0), uo: piece.uo,
-                    angles: vec![], tail: None, marked: false, video: piece.video,
+                    angles: vec![], tail: None, marked: false, video: key.3, ready: vec![], places: vec![],
                 }));
+            }
+        }
+    }
+    // the second and later clips of titles made of ready ones, after the tails
+    for t in &p.titles {
+        for piece in &t.ready {
+            let next = format!("{k:05}");
+            let name = ready_clip(piece, &next)?;
+            if name == next {
+                k += 1;
+            }
+            if let Some((_, at)) = pieces.iter_mut().find(|(id, _)| *id == t.id) {
+                at.ready.push((name, piece.clone()));
             }
         }
     }
@@ -1078,7 +1288,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     let interactive: Vec<i64> = nav.titles.iter().enumerate()
         .filter(|(_, (k, _, _))| *k == "menu").map(|(n, _)| n as i64 + 1).collect();
     let objects: Vec<i64> = (0..nav.titles.len() as i64).collect();
-    let range = formats::dynamic_range_code(p.plays_first()?.dynamic_range()).unwrap_or(0);
+    let range = first_range(&p.plays_first()?);
     write_both(out_dir, "index.bdmv", &hdmv::index_bdmv(&objects, nav.first_play, nav.top_menu,
                                                        first_piece.video_format, first_piece.frame_rate,
                                                        &interactive, range, version)?)?;

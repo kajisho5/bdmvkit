@@ -35,6 +35,13 @@ pub const CODING_DTSHD: i64 = 0x85;
 pub const CODING_DTSHD_MA: i64 = 0x86;
 pub const CODING_PG: i64 = 0x90;
 pub const CODING_IG: i64 = 0x91;
+/// What a clip used as it is may carry (bd_stream_type_e of bluray.h):
+/// MPEG-1, MPEG-2, H.264, HEVC and VC-1 video ...
+pub const VIDEO_CODINGS: [i64; 5] = [0x01, 0x02, CODING_H264, CODING_HEVC, 0xEA];
+/// ... MPEG-1 and MPEG-2 sound, LPCM, AC-3, DTS, TrueHD, Dolby Digital Plus
+/// and DTS-HD.
+pub const SOUND_CODINGS: [i64; 9] =
+    [0x03, 0x04, CODING_LPCM, CODING_AC3, CODING_DTS, 0x83, 0x84, CODING_DTSHD, CODING_DTSHD_MA];
 pub const DTS_CODINGS: [i64; 3] = [CODING_DTS, CODING_DTSHD, CODING_DTSHD_MA];
 const HIGH_RATE_CODINGS: [i64; 3] = [CODING_LPCM, CODING_DTSHD, CODING_DTSHD_MA];
 
@@ -161,6 +168,21 @@ pub fn video_codes(fps: Fps, video: &str) -> Option<(i64, i64)> {
         _ => &[((24000, 1001), (6, 1)), ((25, 1), (4, 3)), ((30000, 1001), (4, 4))],
     };
     table.iter().find(|((n, d), _)| eq(fps, *n, *d)).map(|(_, c)| *c)
+}
+
+/// formats.RATES: the rate a frame_rate code stands for (bd_video_rate_e of
+/// bluray.h).
+pub fn rate_of(code: i64) -> Option<Fps> {
+    let (n, d) = match code {
+        1 => (24000, 1001),
+        2 => (24, 1),
+        3 => (25, 1),
+        4 => (30000, 1001),
+        6 => (50, 1),
+        7 => (60000, 1001),
+        _ => return None,
+    };
+    Some((Num::Int(n), Num::Int(d)))
 }
 
 /// formats.rate_code: a sound track's sampling_frequency code.

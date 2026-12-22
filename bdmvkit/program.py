@@ -26,8 +26,8 @@ import math
 import re
 
 from .errors import BdmvError
-from .formats import (COLOR_SPACES, DYNAMIC_RANGES, MAX_ANGLES, MAX_AUDIO_TRACKS, TS_RATE,
-                      rate_code)
+from .formats import (AUDIO_PID, COLOR_SPACES, DYNAMIC_RANGES, MAX_ANGLES, MAX_AUDIO_TRACKS, PG_PID,
+                      TS_RATE, VIDEO_PID, rate_code)
 from .uops import KEYS
 
 
@@ -72,6 +72,23 @@ class Subtitle:
 
 
 @dataclasses.dataclass
+class ReadyPiece:
+    """A clip that is on a disc already, or a part of one (cut.cut_clip), used
+    again as it is: a play item of its own in its title."""
+    clip: str                    # the .m2ts, whole aligned units
+    clpi: bytes                  # its clip information, written byte for byte
+    streams: list                # playlist.StreamEntry: its video and the sound tracks and
+    # (subtitle tracks the title has, each kind in the title's order. What is
+    # not listed stays in the clip, and no player shows it)
+    first: int                   # where it plays from (IN) and to (OUT): 45 kHz, on its own
+    end: int                     # time line
+    connection: int = 1          # connection_condition: 1, or 5 or 6 of a seamless join
+    # (5 and 6 are for two clips that a disc plays one after the other so and
+    # that follow each other here too, neither of them cut in between: what
+    # such clips must fulfil is not checked)
+
+
+@dataclasses.dataclass
 class Title:
     id: str
     clip: str                    # an encoded .m2ts
@@ -105,6 +122,12 @@ class Title:
     color_space: str = None      # "bt709" or "bt2020" there (None: HDR10 bt2020, SDR bt709)
     # (The picture, rate and range are those of all its clips: its angles'
     # and its tail's too)
+    ready: list = dataclasses.field(default_factory=list)
+    # (ReadyPiece: the title is these clips, used as they are, one after the
+    # other, and has no `clip`, angles or pop-up menu. `chapters` count from
+    # its start over all of them. `audio` and `subtitles` say which track is
+    # the default or forced, one for each that the pieces list; fps, video,
+    # ts_rate, dynamic_range, color_space and tail_audio are its tail's)
 
 
 @dataclasses.dataclass
@@ -276,7 +299,7 @@ class Program:
             if len(t.audio) > MAX_AUDIO_TRACKS:
                 raise BdmvError(f"title {t.id!r} has {len(t.audio)} sound tracks; a Blu-ray "
                                 f"title has at most {MAX_AUDIO_TRACKS}")
-            for k, a in enumerate(t.audio, 1):
+            for k, a in enumerate(() if t.ready else t.audio, 1):
                 try:
                     rate_code(a.coding, a.rate)
                 except BdmvError as e:
@@ -285,6 +308,8 @@ class Program:
                 raise BdmvError(f"title {t.id!r}: its tail has {len(t.tail_audio)} sound tracks "
                                 f"and the title {len(t.audio)}; the track a viewer chose must "
                                 "be in both")
+            if t.ready:
+                _check_ready(t)
         for x in self.titles + self.menus:
             for k in x.prohibit:
                 if k not in KEYS:
@@ -378,6 +403,52 @@ TITLE_VIDEO = {"1080": ("1080", "1080p", "720"), "720": ("1080", "1080p", "720")
                "2160": ("2160",)}
 
 _LANG = re.compile(r"[A-Za-z]{3}")
+
+
+# the PIDs of the streams a ready clip may list, by kind: the first and how many
+READY_PIDS = {"video": (VIDEO_PID, 1), "audio": (AUDIO_PID, MAX_AUDIO_TRACKS), "pg": (PG_PID, 32)}
+
+
+def _check_ready(title):
+    """BdmvError for a title of ready clips that cannot be written, as far as
+    it can be said without its files (nav.check_ready)."""
+    for what, there in (("a clip of its own", title.clip), ("a pop-up menu", title.popup or title.popup_buttons),
+                        ("pictures held until Next", title.hold), ("angles", title.angles)):
+        if there:
+            raise BdmvError(f"title {title.id!r} is made of clips used as they are; it cannot have {what} "
+                            "as well")
+    for k, piece in enumerate(title.ready, 1):
+        where = f"title {title.id!r}, ready clip {k}"
+        if piece.connection not in (1, 5, 6):
+            raise BdmvError(f"{where}: a connection of {piece.connection}; it is 1, 5 or 6")
+        if k == 1 and piece.connection != 1:
+            raise BdmvError(f"{where}: a connection of {piece.connection}; the first clip joins none before "
+                            "it, so its own is 1")
+        if not 0 <= piece.first < piece.end <= 0xFFFFFFFF:
+            raise BdmvError(f"{where}: from {piece.first} to {piece.end} (45 kHz) is not a span of time")
+        pids, counts = [], dict.fromkeys(READY_PIDS, 0)
+        for s in piece.streams:
+            if len(s.attributes) != 5:
+                raise BdmvError(f"{where}: stream {s.pid:#06x} has {len(s.attributes)} bytes of attributes, "
+                                "not 5")
+            if s.kind is None:
+                raise BdmvError(f"{where}: stream {s.pid:#06x} is of type {s.attributes[0]:#04x}; a clip used "
+                                "as it is lists its video, sound tracks and picture subtitles (buttons lead "
+                                "into the disc they come from)")
+            first, n = READY_PIDS[s.kind]
+            if not first <= s.pid < first + n:
+                raise BdmvError(f"{where}: stream {s.pid:#06x} of type {s.attributes[0]:#04x} is not in the "
+                                f"PIDs {first:#06x} to {first + n - 1:#06x}")
+            if s.pid in pids:
+                raise BdmvError(f"{where}: stream {s.pid:#06x} is listed twice")
+            pids.append(s.pid)
+            counts[s.kind] += 1
+        if not counts["video"]:
+            raise BdmvError(f"{where}: its video (stream {VIDEO_PID:#06x}) is not listed")
+        for kind, what, tracks in (("audio", "sound", title.audio), ("pg", "subtitle", title.subtitles)):
+            if counts[kind] != len(tracks):
+                raise BdmvError(f"{where} lists {counts[kind]} {what} track(s) and the title has "
+                                f"{len(tracks)}; a track a viewer chose must be in every clip")
 
 
 def _finite(t):

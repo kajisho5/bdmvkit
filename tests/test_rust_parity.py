@@ -15,8 +15,9 @@ in place, a piece at a time, with the section CRC made again) and the
 navigation of a disc (bdmvkit.nav.write_program, with bdmvkit.program,
 clip, playlist, hdmv, uops and formats: clip information, playlists,
 index.bdmv and MovieObject.bdmv, from a program given as JSON), PGS
-subtitles (bdmvkit.pgs: a track from cues, and a track read back) and the
-IG streams of menus (bdmvkit.igs.ig_stream).
+subtitles (bdmvkit.pgs: a track from cues, a track read back, and a track
+moved in time), the IG streams of menus (bdmvkit.igs.ig_stream), and clips
+that are used as they are (clip.read_clpi, cut.cut_clip, Title.ready).
 
 The inputs: clips made byte by byte (key frames, pictures out of order,
 PES packets without a time, adaptation fields, program map tables over
@@ -1165,6 +1166,183 @@ def plan_cases():
 class TestPlan(Parity):
     def test_cases(self):
         self.assertGreater(self.run_cases(plan_cases()), 140)
+
+
+# -- clips used as they are, parts of clips, subtitles moved ------------------------------
+
+def ready_cases(fx):
+    """clip.read_clpi, cut.cut_clip, titles of ready clips and pgs.shift, on
+    the clip of tests/test_cut_clip.py."""
+    from bdmvkit import pgs
+    from bdmvkit.clip import read_clpi
+    from bdmvkit.formats import VideoStream
+    from bdmvkit.m2ts import fill_last_unit, scan_m2ts
+    from tests.test_cut_clip import SOUND, clip as whole_clip, information
+    path = fx / "r.m2ts"
+    path.write_bytes(whole_clip())
+    fill_last_unit(str(path))
+    data, info = path.read_bytes(), information(str(path))
+    k = [p // 2 for p, _, _ in scan_m2ts(str(path)).entries]
+    spn = [s for _, s, _ in scan_m2ts(str(path)).entries]
+    start, end = read_clpi(info).start, read_clpi(info).end
+    (fx / "uhd.clpi").write_bytes(information(str(path), video=VideoStream(0x24, 1, 2), codes=(8, 7)))
+
+    # the clip information read back, whole and damaged
+    def read(d):
+        return Case(["readclpi", "x.clpi"], {"x.clpi": d})
+    yield "readclpi", read(info)
+    yield "readclpi, 2160 lines", read((fx / "uhd.clpi").read_bytes())
+    yield "readclpi, no file", Case(["readclpi", "x.clpi"])
+    for n in (0, 3, 39, 41, 100, 190, len(info) // 2, len(info) - 7, len(info) - 5):
+        yield f"readclpi, {n} bytes", read(info[:n])
+    parts = [int.from_bytes(info[i:i + 4], "big") for i in (8, 12, 16)]
+    for at in (0, 4, 8, 11, 12, 16, 19, 43, 48, 59, 189, *(p + i for p in parts for i in range(16))):
+        for change in (0x01, 0xFF):
+            yield f"readclpi, byte {at} ^ {change:#04x}", read(info[:at] + bytes([info[at] ^ change]) + info[at + 1:])
+    ep = parts[2]
+    for at in range(ep + 16, min(ep + 80, len(info)), 5):
+        yield f"readclpi, byte {at} of the map", read(info[:at] + bytes([info[at] ^ 0x55]) + info[at + 1:])
+
+    def cut(first, to, d=None, i=None, out="cut.m2ts", files=None):
+        return Case(["cutclip", "r.m2ts", "r.clpi", str(first), str(to), out],
+                    {"r.m2ts": path if d is None else d, "r.clpi": i or info, **(files or {})})
+    yield "cutclip, all of it", cut(start, end)
+    yield "cutclip, the start", cut(start, k[1])
+    yield "cutclip, the end", cut(k[6] + 5, end)
+    for first, to in ((k[3], k[4]), (k[3] - 1, k[4]), (k[3] + 5000, k[4] + 9000), (k[1], k[2] + 1), (k[5], k[5] + 1)):
+        yield f"cutclip, {first} to {to}", cut(first, to)
+    yield "cutclip, a clip that does not fill its last unit", cut(
+        start, end, data[:-192 * 40], information(str(cut_file(fx, data[:-192 * 40]))))
+    for first, to in ((start - 1, k[2]), (start, end + 1), (k[2], k[2]), (k[3], k[2]), (-5, k[2])):
+        yield f"cutclip, not within: {first} to {to}", cut(first, to)
+    yield "cutclip, a file cut off", cut(k[2], k[3], data[:-192])
+    yield "cutclip, no clip", Case(["cutclip", "r.m2ts", "r.clpi", "1", "2", "o"], {"r.clpi": info})
+    yield "cutclip, over a file", cut(k[2], k[3], out="r.clpi")
+    yield "cutclip, into no folder", cut(k[2], k[3], out="no/cut.m2ts")
+    yield "cutclip, no clip information", cut(k[2], k[3], i=b"MPLS0200" + bytes(80))
+    at = 192 * (spn[3] + 40)
+    for i, byte, what in ((4, 0, "lost sync"), (7, 0xD0, "scrambled")):
+        yield f"cutclip, {what}", cut(k[3], k[4], data[:at + i] + bytes([byte]) + data[at + i + 1:])
+    for n in (3, 4):
+        at = 192 * spn[n] + 5
+        yield f"cutclip, no picture at key frame {n}", cut(k[3], k[4], data[:at] + b"\x10" + data[at + 1:])
+    bare = b"".join(data[i:i + 192] for i in range(0, len(data), 192) if data[i + 5:i + 7] != b"\x40\0")
+    yield "cutclip, no tables", cut(k[3], k[4], bare, information(str(cut_file(fx, bare))))
+    for argv in ([], ["a"], ["a", "b", "1", "2"], ["a", "b", "x", "2", "o"], ["a", "b", "1", "2", "o", "p"], ["-h"]):
+        yield f"argv cutclip {' '.join(argv)}", Case(["cutclip", *argv], status_only=True)
+
+    # titles of ready clips
+    streams = [[s.pid, s.attributes.hex()] for s in read_clpi(info).streams]
+    tracks = {"audio": [{"coding": AC3}, {"coding": LPCM, "default": True}], "subtitles": [{"forced": True}]}
+    files = {"r.m2ts": path, "r.clpi": info, "b.m2ts": clip(gops=2), "m.m2ts": clip(gops=1, start=4500)}
+
+    def R(first=start, to=end, **kw):
+        return {"clip": "r.m2ts", "clpi": "r.clpi", "streams": streams, "first": first, "end": to, **kw}
+
+    def ready(*pieces, tid="1", **kw):
+        return {"id": tid, "ready": list(pieces), **tracks, **kw}
+
+    def disc(titles, *argv, more_files=None, **spec):
+        return Case(["program", "p.json", "out", *argv],
+                    {**files, **(more_files or {}), "p.json": json.dumps({"titles": titles, **spec}).encode()})
+    plain = T("2", "b.m2ts", audio=[{"coding": AC3}])
+    yield "ready, a clip", disc([ready(R())])
+    yield "ready, a clip moved", disc([ready(R(start, k[2]), R(k[4]))], "--move")
+    three = ready(R(start, k[2]), R(k[3] + 9, k[4], connection=5), R(k[5], end, connection=6),
+                  chapters=[0, 0.3, 0.5, 1.1, 1.5, 2, 99], tail="b.m2ts", tail_audio=[{"coding": AC3}, {"coding": LPCM}],
+                  prohibit=["next"])
+    menu = {"id": "m", "clip": "m.m2ts", "buttons": [B("a", "title:1"), B("b", "chapter:1:3"), B("c", "playlist:p")]}
+    yield "ready, three pieces, a menu and playlists", disc(
+        [three, plain], menus=[menu], first_play="menu:m",
+        playlists=[{"id": "p", "items": [{"title": "1", "first": 2, "last": 3}, {"title": "2"}, {"title": "1", "first": 3,
+                                                                                                 "last": 3}]},
+                   {"id": "q", "items": [{"title": "1", "first": 1, "last": 2}, {"title": "1", "first": 4}],
+                    "order": "shuffle"}])
+    for order in (0, 1):
+        titles = [plain, three, ready(R(k[1], k[3]), tid="3")]
+        yield f"ready, after a title ({order})", disc(titles[::-1] if order else titles, "--move")
+    yield "ready, another copy of the clip", disc([ready(R(start, k[2]), R(k[2], k[4], clip="r2.m2ts"))],
+                                                 more_files={"r2.m2ts": path})
+    fra = streams[2][1][:4] + b"fra".hex()
+    yield "ready, streams in another order and language", disc(
+        [{**ready(R(streams=[[0x1101, fra], streams[0], streams[1]])), "subtitles": []}])
+    yield "ready, chapters where a piece starts", disc([ready(R(start, k[2]), R(k[2]), chapters=[0, 1.05, 1.07, 1.06])])
+    yield "ready, 2160 lines", disc([ready(R(clpi="u.clpi", streams=[[0x1011, "2487120000"], *streams[1:]]))],
+                                    video="2160", more_files={"u.clpi": fx / "uhd.clpi"})
+    for name, t, spec in (
+            ("a clip as well", ready(R(), clip="b.m2ts"), {}), ("angles", ready(R(), angles=["r.m2ts"]), {}),
+            ("a pop-up menu", ready(R(), popup=True), {}), ("held", ready(R(), hold=True), {}),
+            ("a connection", ready(R(connection=5)), {}), ("a connection of 3", ready(R(), R(connection=3)), {}),
+            ("no time", ready(R(k[1], k[1])), {}), ("a time before 0", ready(R(-1)), {}),
+            ("a time of 33 bits", ready(R(to=2**32)), {}), ("not in the clip", ready(R(), R(start - 1)), {}),
+            ("no streams", ready(R(streams=[])), {}), ("no video", ready(R(streams=streams[1:])), {}),
+            ("a stream twice", ready(R(streams=[*streams, streams[1]])), {}),
+            ("a short stream", ready(R(streams=[*streams[:3], [0x1200, "90656e67"]])), {}),
+            ("an empty stream", ready(R(streams=[*streams, [0x1201, ""]])), {}),
+            ("buttons", ready(R(streams=[*streams, [0x1400, "91656e6700"]])), {}),
+            ("a stream at a wrong PID", ready(R(streams=[*streams[:3], [0x1300, "90656e6700"]])), {}),
+            ("a stream that is not there", ready(R(streams=[*streams[:3], [0x1201, "90656e6700"]])), {}),
+            ("another coding", ready(R(streams=[streams[0], [0x1100, "8331656e67"], *streams[2:]])), {}),
+            ("fewer sound tracks", ready(R(), R(streams=[*streams[:2], streams[3]])), {}),
+            ("more subtitles", ready(R(), subtitles=[]), {}), ("HEVC", ready(R()), {"video": "2160", "fps": [24, 1]}),
+            ("a missing clip", ready(R(clip="none.m2ts")), {}), ("a missing clpi", ready(R(clpi="none.clpi")), {}),
+            ("no clip information", ready(R(clpi="b.m2ts")), {}), ("another clip", ready(R(clip="b.m2ts")), {}),
+            ("a chapter that is not there", ready(R(), chapters=[0], end="chapter:1:2"), {})):
+        yield f"ready, {name}", disc([t], **spec)
+    yield "ready, 2160 lines on a disc of 1080", disc([ready(R(clpi="u.clpi"))], more_files={"u.clpi": fx / "uhd.clpi"})
+    short = data[:-192]
+    counted = info[:56] + (len(short) // 192).to_bytes(4, "big") + info[60:]
+    yield "ready, a last unit that is not whole", disc([ready(R())], more_files={"r.m2ts": short, "r.clpi": counted})
+    for n in (0, 4, 7):
+        at = 192 * spn[n] + 4
+        yield f"ready, key frame {n} is none", disc([ready(R(), chapters=[0, 0.5 * n + 0.07])], more_files={
+            "r.m2ts": data[:at] + b"\0" + data[at + 1:]})
+
+    # subtitles moved
+    pic = (bytes([1, 2] * 50), 10, 10, 100, 200)
+    pal = pgs.picture_palette([(255, 0, 0, 255), (0, 255, 0, 128)])
+    track = fx / "s.sup"
+    pgs.write_sup(str(track), [(1.0, 2.0, pic, pal), (3.0, 4.5, pic, pal), (5.0, 6.0, pic, pal)], (1920, 1080), forced=True)
+    sup = track.read_bytes()
+
+    def moved(by, d=sup):
+        return Case(["shiftsup", "s.sup", str(by), "o.sup"], {"s.sup": d})
+    for by in (0, 1, 90000, 2**32 - 540001, 2**32 - 540000, 2**32 - 1, -1, -89999, -90000, -90001, -135000, -180000,
+               -200000, -270000, -300000, -540000, -540001, -2**40):
+        yield f"shiftsup, {by}", moved(by)
+    # as a clip has them: decoding times, and an acquisition point after a normal set
+    timed = bytearray(sup[60:])
+    i = timed.index(b"PG") if timed[:2] != b"PG" else 0
+    timed, n = timed[i:], 0
+    pos = 0
+    while pos < len(timed):
+        timed[pos + 6:pos + 10] = (int.from_bytes(timed[pos + 2:pos + 6], "big") - 900).to_bytes(4, "big")
+        if timed[pos + 10] == pgs.PCS:
+            timed[pos + 13 + 7] = (0x80, 0x00, 0x40)[n % 3]
+            n += 1
+        pos += 13 + int.from_bytes(timed[pos + 11:pos + 13], "big")
+    for by in (0, 500, -90500, -180001, -280000, -500000, 2**32 - 540000):
+        yield f"shiftsup, with decoding times, {by}", moved(by, bytes(timed))
+    for n in (0, 1, 2, 12, 13, 20, 24, 40, 60, len(sup) - 1):
+        yield f"shiftsup, {n} bytes", moved(5, sup[:n])
+    for at in (0, 10, 12, 60, 70):
+        yield f"shiftsup, byte {at} changed", moved(5, sup[:at] + bytes([sup[at] ^ 0x91]) + sup[at + 1:])
+    for argv in ([], ["a", "1"], ["a", "x", "b"], ["a", "1", "b", "c"], ["-h"]):
+        yield f"argv shiftsup {' '.join(argv)}", Case(["shiftsup", *argv], status_only=True)
+
+
+def cut_file(fx, data):
+    path = fx / "x.m2ts"
+    path.write_bytes(data)
+    return path
+
+
+@unittest.skipUnless(CARGO, "needs cargo")
+class TestReadyClips(Parity):
+    def test_cases(self):
+        with tempfile.TemporaryDirectory(prefix="bdmvkit-parity-ready-") as tmp:
+            n = self.run_cases(ready_cases(Path(tmp)))
+        self.assertGreater(n, 250)
 
 
 # -- clips encoded by bdmvkit (ffmpeg with libx264) -----------------------------------------

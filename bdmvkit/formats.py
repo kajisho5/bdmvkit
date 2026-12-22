@@ -72,6 +72,8 @@ FORMATS_2160 = {
     (50, 1): (8, 6),           # 2160p 50
     (60000, 1001): (8, 7),     # 2160p 59.94
 }
+# the frame_rate codes' rates (bd_video_rate_e of bluray.h)
+RATES = {1: (24000, 1001), 2: (24, 1), 3: (25, 1), 4: (30000, 1001), 6: (50, 1), 7: (60000, 1001)}
 KINDS = {"1080": FORMATS, "1080p": FORMATS_1080P, "720": FORMATS_720, "2160": FORMATS_2160}
 FRAMES = {"1080": (WIDTH, HEIGHT), "1080p": (WIDTH, HEIGHT), "720": (1280, 720),
           "2160": (3840, 2160)}
@@ -117,6 +119,13 @@ CODING_H264, CODING_LPCM, CODING_AC3, CODING_DTS = 0x1B, 0x80, 0x81, 0x82
 # extensions (the stream types of libbluray's bluray.h)
 CODING_DTSHD, CODING_DTSHD_MA = 0x85, 0x86
 CODING_PG, CODING_IG = 0x90, 0x91
+# what a clip used as it is may carry besides (bd_stream_type_e of bluray.h):
+# MPEG-1, MPEG-2 and VC-1 video; MPEG-1 and MPEG-2 sound, TrueHD and
+# Dolby Digital Plus
+CODING_MPEG1, CODING_MPEG2, CODING_VC1 = 0x01, 0x02, 0xEA
+VIDEO_CODINGS = (CODING_MPEG1, CODING_MPEG2, CODING_H264, CODING_HEVC, CODING_VC1)
+SOUND_CODINGS = (0x03, 0x04, CODING_LPCM, CODING_AC3, CODING_DTS, 0x83, 0x84, CODING_DTSHD,
+                 CODING_DTSHD_MA)
 DTS_CODINGS = (CODING_DTS, CODING_DTSHD, CODING_DTSHD_MA)
 
 # bd_dynamic_range_type_e and bd_color_space_e of bluray.h. What libbluray

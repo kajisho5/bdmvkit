@@ -32,7 +32,7 @@ pub struct ClipScan {
     pub entries: Vec<(i64, i64, i64)>,
 }
 
-fn pts_at(b: &[u8], i: usize) -> i64 {
+pub(crate) fn pts_at(b: &[u8], i: usize) -> i64 {
     ((b[i] as i64 >> 1) & 7) << 30
         | (b[i + 1] as i64) << 22
         | (b[i + 2] as i64 >> 1) << 15

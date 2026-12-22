@@ -13,9 +13,46 @@ holds, so those two were observed with libbluray (a test tool here, used
 through its public API, bluray.h), see angle_block.
 """
 
-from .formats import (AUDIO_PID, CODING_IG, CODING_PG, H264, IG_PID, PG_PID, VERSION, VIDEO_PID,
-                      rate_code)
+import dataclasses
+import re
+
+from .errors import BdmvError
+from .formats import (AUDIO_PID, CODING_IG, CODING_PG, H264, IG_PID, PG_PID, SOUND_CODINGS, VERSION,
+                      VIDEO_CODINGS, VIDEO_PID, rate_code)
 from .hdmv import _u8, _u16, _u32
+
+
+@dataclasses.dataclass(frozen=True)
+class StreamEntry:
+    """A stream of a clip as a play item lists it: its PID and the 5 bytes of
+    its attributes (video: coding, format and rate, colours, 0, 0; sound:
+    coding, layout and rate, language; picture subtitles: coding, language, 0).
+    Those of a clip that is used as it is come from its clip information
+    (clip.read_clpi) or from the playlist of the disc it was on."""
+    pid: int
+    attributes: bytes
+
+    @property
+    def kind(self):
+        """"video", "audio" or "pg" (picture subtitles), or None: a stream
+        a title made of ready clips does not list."""
+        coding = self.attributes[0] if self.attributes else 0
+        return "video" if coding in VIDEO_CODINGS else "audio" if coding in SOUND_CODINGS else \
+            "pg" if coding == CODING_PG else None
+
+    @property
+    def lang(self):
+        """The three bytes of its language (empty: a video stream)."""
+        return {"audio": self.attributes[2:5], "pg": self.attributes[1:4]}.get(self.kind, b"")
+
+    def with_lang(self, lang):
+        """The same stream in another language (ISO 639-2, "eng")."""
+        if self.kind not in ("audio", "pg"):
+            raise BdmvError(f"the stream {self.pid:#06x} has no language")
+        if not re.fullmatch(r"[A-Za-z]{3}", lang):
+            raise BdmvError(f"language {lang!r} is not a code of three letters (ISO 639-2)")
+        at = 2 if self.kind == "audio" else 1
+        return StreamEntry(self.pid, self.attributes[:at] + lang.encode("ascii") + self.attributes[at + 3:])
 
 
 def _video_attr(video_format, frame_rate, video=H264):
@@ -67,12 +104,14 @@ def angle_block(angles):
 
 def mpls(items, marks, uo=0, version=VERSION):
     """A playlist. items: [(clip name, in, out, video_format, frame_rate,
-    audio, pg, ig, still[, uo[, angles[, video]]])] played one after the other, times in 45 kHz
+    audio, pg, ig, still[, uo[, angles[, video[, streams, connection]]]])] played one after the other, times in 45 kHz
     on each clip's time line, audio [(coding, channels, lang3, rate)], pg [lang3]
     (subtitles), ig: the clip carries menu buttons, still: 2 holds the
     last picture (a still menu), (1, s) holds it for s seconds, uo: the
     item's UO mask, angles: the clip names of its angles 2, 3 ... (a
-    multi-angle item: angle_block), video: the clip's formats.VideoStream; marks: chapter marks as (item index, time); uo: the
+    multi-angle item: angle_block), video: the clip's formats.VideoStream,
+    streams: the StreamEntry of a clip used as it is, instead of all that the
+    codes, audio, pg and ig say, connection: its connection_condition; marks: chapter marks as (item index, time); uo: the
     whole playlist's UO mask (the remote keys it does not allow)."""
     # (the last 16 bits: 0x0800 is sdr_conversion_notification_flag by
     # bluray.h's name; no public description says when it is set, so it stays 0)
@@ -83,21 +122,23 @@ def mpls(items, marks, uo=0, version=VERSION):
         item_uo = it[9] if len(it) > 9 else 0
         angles = it[10] if len(it) > 10 else ()
         video = it[11] if len(it) > 11 else H264
-        stn = _u16(0) + bytes([1, len(audio), len(pg), int(ig), 0, 0, 0, 0]) + bytes(4)
-        entry = _u8(1) + _u16(VIDEO_PID) + bytes(6)
-        stn += _u8(len(entry)) + entry + _u8(5) + _video_attr(video_format, frame_rate, video)
-        for k, tr in enumerate(audio):
-            entry = _u8(1) + _u16(AUDIO_PID + k) + bytes(6)
-            stn += _u8(len(entry)) + entry + _u8(5) + _audio_attr(tr)
-        for k, lang in enumerate(pg):
-            entry = _u8(1) + _u16(PG_PID + k) + bytes(6)
-            stn += _u8(len(entry)) + entry + _u8(5) + _pg_attr(lang)
-        if ig:
-            entry = _u8(1) + _u16(IG_PID) + bytes(6)
-            stn += _u8(len(entry)) + entry + _u8(5) + _pg_attr("und", CODING_IG)
+        streams = it[12] if len(it) > 12 else ()
+        if streams:
+            # (in the order given within a kind: a player numbers them so)
+            table = [[s for s in streams if s.kind == kind] for kind in ("video", "audio", "pg")] + [[]]
+        else:
+            table = [[StreamEntry(VIDEO_PID, _video_attr(video_format, frame_rate, video))],
+                     [StreamEntry(AUDIO_PID + k, _audio_attr(tr)) for k, tr in enumerate(audio)],
+                     [StreamEntry(PG_PID + k, _pg_attr(lang)) for k, lang in enumerate(pg)],
+                     [StreamEntry(IG_PID, _pg_attr("und", CODING_IG))] if ig else []]
+        stn = _u16(0) + bytes(len(kind) for kind in table) + bytes(4) + bytes(4)
+        for s in (s for kind in table for s in kind):
+            entry = _u8(1) + _u16(s.pid) + bytes(6)
+            stn += _u8(len(entry)) + entry + _u8(5) + s.attributes
         still_mode, still_time = still if isinstance(still, tuple) else (still, 0)
         # connection_condition 1: the clips are not seamless; STC id 0
-        flags = 1 | (MULTI_ANGLE if angles else 0)
+        connection = it[13] if len(it) > 13 else 1
+        flags = connection | (MULTI_ANGLE if angles else 0)
         item = clip.encode("ascii") + b"M2TS" + _u16(flags) + _u8(0) + _u32(in_time) + \
             _u32(out_time) + item_uo.to_bytes(8, "big") + _u8(0) + _u8(still_mode) + _u16(still_time) + \
             (angle_block(angles) if angles else b"") + _u16(len(stn)) + stn

@@ -272,6 +272,7 @@ impl Disc {
                 ts_rate: None,
                 dynamic_range: "sdr".into(),
                 color_space: None,
+                ready: vec![],
             });
         }
         let mut menus = Vec::new();
