@@ -546,7 +546,7 @@ frames or index pictures), `readsup FILE.sup` (a track read back) and `ig
 SPEC.json OUT` (a menu's buttons from RGBA pictures), `encodeclip
 SPEC.json` (`encode.encode_clip` with every option) and `disc DISC.json OUT
 [--move] [--fast]` (`build`, the clips moved with `--move`).
-`tests/test_rust_parity.py` runs both on the same inputs, 1155 command
+`tests/test_rust_parity.py` runs both on the same inputs, 1206 command
 lines (clips made byte by byte, broken ones among them, and clips encoded
 by bdmvkit with ffmpeg: 1080p and 1080i, AC-3, LPCM and DTS, 32 sound
 tracks, subtitles, a menu and a pop-up menu; programs with titles,
