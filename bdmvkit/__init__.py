@@ -8,7 +8,9 @@
   `nav.write_program`, with the navigation commands (`nav.Navigation`).
 * `bdmvkit.igs`: a menu's buttons as an Interactive Graphics stream.
 * `bdmvkit.encode.encode_clip`: a clip encoded for Blu-ray with ffmpeg + x264.
-* `bdmvkit.pgs`: PGS subtitle streams (.sup) from pictures.
+* `bdmvkit.pgs`: PGS subtitle streams (.sup) from pictures, and moved in time.
+* `program.ReadyPiece`: a title of clips that are on a disc already, used as
+  they are, with `clip.read_clpi`; `bdmvkit.cut.cut_clip`: a part of one.
 * `bdmvkit.plan_disc`: the bit rates of a proceedings disc (sessions from a
   chapter list on a BD-25 or BD-50, each above a quality floor or reported).
 * The files themselves: `playlist.mpls`, `clip.clpi`, `hdmv.index_bdmv`,

@@ -41,8 +41,10 @@ whole aligned unit, as the format asks, and adds a title's tail: a clip
 played after it where a menu or a stop follows (both below). 0.14 lets a
 title have a kind of picture and a transport rate of its own (1080p at 59.94
 for players of AVCHD Progressive), and writes discs of 2160 lines: the
-folder of an Ultra HD Blu-ray, with HEVC clips in SDR or HDR10 (both
-below).
+folder of an Ultra HD Blu-ray, with HEVC clips in SDR or HDR10. It also
+makes titles of clips that are on a disc already, used as they are, cuts a
+part out of such a clip without encoding, and moves the times of a subtitle
+track (all below).
 
 ## Why
 
@@ -179,6 +181,62 @@ buttons of a menu and the subtitles are placed on 1920 x 1080
 (`formats.graphics_size("2160")`), as on a Blu-ray disc. bdmvkit's own
 encoder makes H.264 alone, so the clips are for you to encode, and a
 `disc.json` cannot ask for such a disc.
+
+A title of a `Program` can be made of clips that are on an unencrypted disc
+already, used **as they are**: `Title.ready`, a list of `ReadyPiece`s, one
+play item each. Nothing of the clip changes, not a byte, and its clip
+information is written byte for byte.
+
+```python
+from bdmvkit.clip import read_clpi
+from bdmvkit.cut import cut_clip
+from bdmvkit.nav import write_program
+from bdmvkit.program import Audio, Program, ReadyPiece, Title
+
+with open("disc/BDMV/CLIPINF/00004.clpi", "rb") as f:
+    clpi = f.read()
+info = read_clpi(clpi)                                   # its streams, times and key frames
+video, english, japanese = info.streams
+part = cut_clip("disc/BDMV/STREAM/00004.m2ts", clpi,
+                info.start + 45000 * 60, info.start + 45000 * 90, "part.m2ts")   # 1:00 to 1:30
+write_program(Program([
+    Title("1", None, chapters=[0, 600], audio=[Audio(0x81)],
+          ready=[ReadyPiece("disc/BDMV/STREAM/00004.m2ts", clpi, [video, japanese], info.start, info.end)]),
+    Title("2", None, audio=[Audio(0x81)],
+          ready=[ReadyPiece("part.m2ts", part.clpi, [video, english.with_lang("eng")],
+                            info.start + 45000 * 60, info.start + 45000 * 90)])]), "out", move=False)
+```
+
+`streams` are the clip's video and the sound and subtitle tracks the title
+has, in the order a viewer steps through them; what is not listed stays in
+the clip, and no player shows it. A `StreamEntry` is a PID and the 5 bytes a
+playlist says of the stream; `with_lang` gives it another language. `first`
+and `end` are a play item's IN and OUT, 45 kHz on the clip's own time line.
+`audio` and `subtitles` of the title say which track is the default or
+forced, one for each that is listed. Chapters are seconds from the title's
+start over all its pieces, and land on key frames or where a piece starts. A
+piece's `connection` is 1, or 5 or 6 where the clips were joined seamlessly
+on their disc and follow each other here too; what such clips must fulfil is
+not checked. A clip that several pieces play is on the disc once. The title
+may have a tail and keys turned off, and menus and playlists link to it as to
+any other; it has no angles, no pop-up menu and no buttons.
+`nav.check_ready(piece, video)` says beforehand whether a clip can be used so.
+
+`cut_clip` writes a part of a clip as a clip of its own, without encoding.
+It starts at the key frame at or before the part's start and ends at the
+first key frame at least a second after its end, so that sound that arrives
+later than its pictures is there. The new clip keeps the old one's times: the
+IN and OUT asked for stay the same numbers. In front stand the last program
+tables before the part; packets that go on with something begun before it
+are left out, what the end breaks off becomes null packets, and null packets
+fill the last aligned unit. The clip information is made anew: packet count,
+one time sequence, and the entry-point map of the key frames that are left.
+A cut over all of a clip is that clip, with its last unit filled.
+
+`pgs.shift(data, by)` moves the times of a subtitle track (`.sup`) by `by`
+ticks of 90 kHz: a track copied out of a clip starts where the clip does.
+What would be shown before 0 is left out, but for the picture still shown at
+0.
 
 A menu is a picture and its buttons. Each button is a picture of how it
 looks when selected (and, if given, when activated and before it is
@@ -343,6 +401,13 @@ How the disc is laid out:
   folder has no keys (`AACS`), certificate or `BDSVM`: it is an unencrypted
   one. libbluray reads and plays it; no set-top player was tried, and
   whether one plays an unencrypted recorded disc of this kind is not known.
+* A clip used as it is keeps all its clip information says, and the playlist
+  lists the streams with the values of `bluray.h` (`bd_stream_type_e`): MPEG-1,
+  MPEG-2, H.264, HEVC and VC-1 video, those below as sound, TrueHD, Dolby
+  Digital Plus and MPEG sound, and PGS subtitles. Its clip information is
+  read by the layout bdmvkit itself writes. In that of a part (`cut_clip`),
+  what joins the clip with others is written 0 (`is_ATC_delta`), and there are
+  no clip marks and no extension data.
 * Sound is AC-3, LPCM, DTS, DTS-HD High Resolution Audio or DTS-HD Master
   Audio (a DTS-HD track above 48 kHz is marked as such over its 48 kHz core).
   A title has up to 32 sound tracks, the format's limit (a player numbers
@@ -439,6 +504,19 @@ checks the sections above name:
   without the title's sound and subtitle tracks, and a pop-up menu on a
   title with angles;
 * a tail with more or fewer sound tracks than its title;
+* a title of ready clips with a clip of its own, angles, a pop-up menu or
+  pictures held until Next; a piece without its video, with buttons, with a
+  stream twice, at a PID of another kind or that the clip does not have, with
+  more or fewer tracks than the title, or of a time outside the clip;
+* a ready clip that is not what its clip information counts, that does not
+  end on a whole aligned unit (`cut_clip` over all of it makes one that does;
+  bdmvkit's own discs before 0.13 have such clips), whose times start anew
+  within it, that has no key frame where its map says one is, or that is of
+  another kind than the disc (2160 lines or not);
+* clip information that is damaged, and a part of a clip that is scrambled,
+  out of sync or without program tables;
+* a subtitle track to move that is cut off or no PGS track, or whose times
+  would pass 32 bits;
 * a `disc.json` value of the wrong JSON type (a list where an object goes,
   a string where a number goes, a number with a fraction where a track
   number goes, `true` where a title number goes).
@@ -499,6 +577,14 @@ The tests encode real clips, write a disc, and read it back with
   menu is drawn and leads to a title and back (`tests/test_uhd_menu_plays.py`);
 * that a disc that asks for none of these has the bytes 0.13.0 wrote
   (`tests/test_uhd_old_bytes.py`);
+* that a clip used as it is, and its clip information, are the same bytes on
+  the disc, that libbluray lists the streams chosen and plays the pieces one
+  after the other, and that a menu's button leads into one
+  (`tests/test_ready_clip.py`);
+* that the pictures and sound of a part cut out of an MPEG-2 clip with open
+  GOPs and of an H.264 clip with subtitles are the source's
+  (`tests/test_cut_clip.py`), and that a subtitle track taken out of a clip
+  and moved is the one that went in (`tests/test_pgs.py`);
 * the commands every kind of action, title, playlist and menu turns into;
 * that bad input stops with a `BdmvError` saying what is wrong
   (`tests/test_errors.py`).
@@ -519,11 +605,12 @@ marks are made from; `stream_pids`, the streams of the program map table;
 the section CRC made again), the disc's navigation from a program
 (`bdmvkit.nav.write_program` with what it uses: `bdmvkit.program`, the
 titles, playlists, menus and their checks; `bdmvkit.clip`, the clip
-information with its EP map; `bdmvkit.playlist`, the playlists with their
+information with its EP map, and `read_clpi`; `bdmvkit.cut`, a part of a
+clip; `bdmvkit.playlist`, the playlists with their
 chapter marks, stream tables, angle blocks and tails; `bdmvkit.hdmv`, the navigation commands,
 `index.bdmv` and `MovieObject.bdmv`; `bdmvkit.uops` and
 `bdmvkit.formats`), PGS subtitles (`bdmvkit.pgs`: `timeline`, `indexed`,
-`palette`, `picture_palette`, `rle` and `write_sup`, and `forced_flags`,
+`palette`, `picture_palette`, `rle`, `write_sup` and `shift`, and `forced_flags`,
 `decode` and `unrle`, which read a track back) and the Interactive
 Graphics streams of menus (`bdmvkit.igs`: `ig_stream` with `quantize` and
 `auto_nav`), the bit rate plan of a disc of sessions (`bdmvkit.plan`, the
@@ -542,18 +629,22 @@ The Rust command `bdmvkit` takes `encode`, `build`, `plan`, `contract
 PID TYPE [PID TYPE ...] [--chunk BYTES]`, `program SPEC.json OUT
 [--move]` (a program written as JSON, its clips copied or moved into
 `OUT/BDMV`), `sup SPEC.json OUT` (a subtitle track from cues of RGBA
-frames or index pictures), `readsup FILE.sup` (a track read back) and `ig
-SPEC.json OUT` (a menu's buttons from RGBA pictures), `encodeclip
+frames or index pictures), `readsup FILE.sup` (a track read back), `ig
+SPEC.json OUT` (a menu's buttons from RGBA pictures), `readclpi FILE.clpi`,
+`cutclip CLIP.m2ts FILE.clpi FIRST END OUT.m2ts`, `shiftsup FILE.sup BY
+OUT.sup`, `encodeclip
 SPEC.json` (`encode.encode_clip` with every option) and `disc DISC.json OUT
 [--move] [--fast]` (`build`, the clips moved with `--move`).
-`tests/test_rust_parity.py` runs both on the same inputs, 1206 command
+`tests/test_rust_parity.py` runs both on the same inputs, 1464 command
 lines (clips made byte by byte, broken ones among them, and clips encoded
 by bdmvkit with ffmpeg: 1080p and 1080i, AC-3, LPCM and DTS, 32 sound
 tracks, subtitles, a menu and a pop-up menu; programs with titles,
 chapters, playlists in order, random and shuffled, still and moving menus,
 pop-up menus, transitions, titles with angles, tails, titles of 1080p at
 59.94 and transport rates of their own, discs of 2160 lines, clips of every length
-up to a whole aligned unit and every refusal of the checks; subtitle cues
+up to a whole aligned unit and every refusal of the checks; titles of clips
+used as they are, parts cut out of a clip, clip information cut short and
+changed byte by byte, and subtitle tracks moved; subtitle cues
 close together, forced, empty, cut short, of many colours and of bad
 colours; tracks cut and broken at every kind of segment, and one ffmpeg
 read out of a clip; menus of buttons with and without their arrows, of
