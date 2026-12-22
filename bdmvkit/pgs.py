@@ -241,6 +241,63 @@ def write_sup(path, pictures, size, forced=False):
     return path
 
 
+def shift(data, by):
+    """The subtitle track `data` (a .sup as bytes, one copied out of a clip,
+    say) with every time moved by `by` ticks of 90 kHz (less than 0: earlier),
+    as a .sup again. Pictures, places, colours and forced flags stay byte for
+    byte.
+
+    What would be shown before 0 is left out, but for the picture still shown
+    at 0: it starts there, with the sets before it that it is made from. As
+    write_sup's do, the track begins at 0, with an empty composition when
+    nothing else is there (ffmpeg takes the first time it finds for 0). A
+    segment's second time (DTS) moves too; 0 there says there is none. A .sup
+    holds the low 32 bits of a clip's times, so for a clip that starts later
+    than that `by` is made of the low 32 bits as well."""
+    data = bytes(data)
+    sets, open_, pos = [], False, 0             # [(its time, its segments (pts, dts, kind, body))]
+    while pos < len(data):
+        if data[pos:pos + 2] != b"PG":
+            raise BdmvError(f"this is not a PGS subtitle track (.sup): no segment starts at byte {pos}")
+        head = data[pos + 2:pos + 13]
+        size = int.from_bytes(head[9:], "big")
+        body = data[pos + 13:pos + 13 + size]
+        if len(head) < 11 or len(body) < size:
+            raise BdmvError(f"the subtitle track is cut off in the segment at byte {pos}")
+        pts, dts, kind, _ = struct.unpack(">IIBH", head)
+        if kind == PCS:
+            if size < 11:
+                raise BdmvError(f"the subtitle track is damaged: the composition at byte {pos} has {size} "
+                                "bytes")
+            sets.append((pts + by, []))
+            open_ = True
+        elif not open_:
+            raise BdmvError(f"the subtitle track is damaged: the segment at byte {pos} belongs to no "
+                            "composition")
+        sets[-1][1].append((pts, dts, kind, body))
+        open_ = open_ and kind != END
+        pos += 13 + size
+    if not sets:
+        raise BdmvError("the subtitle track is empty")
+    size = struct.unpack(">HH", sets[0][1][0][3][:4])
+    before = next((k for k in range(len(sets), 0, -1) if sets[k - 1][0] < 0), 0)
+    if before and sets[before - 1][1][0][3][10]:
+        # (objects are shown at 0: from the last set that starts afresh, an
+        # epoch start or an acquisition point, on)
+        before = next((k for k in range(before - 1, -1, -1) if sets[k][1][0][3][7] & 0xC0), before - 1)
+    sets = sets[before:]
+    out = b"" if sets and sets[0][0] <= 0 else clear_set(0, size, 0, None)
+    parts = [out]
+    for _, segments in sets:
+        for pts, dts, kind, body in segments:
+            pts, dts = max(0, pts + by), max(0, dts + by) if dts else 0
+            if max(pts, dts) > 0xFFFFFFFF:
+                raise BdmvError(f"a subtitle would be at {max(pts, dts)} (90 kHz); a .sup holds times up to "
+                                f"{0xFFFFFFFF}")
+            parts.append(b"PG" + struct.pack(">IIBH", pts, dts, kind, len(body)) + body)
+    return b"".join(parts)
+
+
 def forced_flags(data):
     """The forced flag of each composition object of a .sup, in order. For
     tests and checks."""

@@ -436,6 +436,80 @@ fn header(data: &[u8], pos: usize) -> Result<(u32, u8, usize)> {
     Ok((u32::from_be_bytes([h[0], h[1], h[2], h[3]]), h[8], u16::from_be_bytes([h[9], h[10]]) as usize))
 }
 
+/// pgs.shift: the subtitle track `data` (a .sup, one copied out of a clip,
+/// say) with every time moved by `by` ticks of 90 kHz, as a .sup again.
+/// Pictures, places, colours and forced flags stay byte for byte.
+///
+/// What would be shown before 0 is left out, but for the picture still shown
+/// at 0: it starts there, with the sets before it that it is made from. The
+/// track begins at 0, with an empty composition when nothing else is there. A
+/// segment's second time (DTS) moves too; 0 there says there is none. A .sup
+/// holds the low 32 bits of a clip's times, so for a clip that starts later
+/// than that `by` is made of the low 32 bits as well.
+pub fn shift(data: &[u8], by: i64) -> Result<Vec<u8>> {
+    /// (pts, dts, kind, body)
+    type Segment<'a> = (i64, i64, u8, &'a [u8]);
+    // each display set: its time, its segments
+    let mut sets: Vec<(i64, Vec<Segment>)> = Vec::new();
+    let (mut open, mut pos) = (false, 0);
+    while pos < data.len() {
+        if part(data, pos, pos + 2) != b"PG" {
+            return bdmv(format!("this is not a PGS subtitle track (.sup): no segment starts at byte {pos}"));
+        }
+        let cut_off = || bdmv(format!("the subtitle track is cut off in the segment at byte {pos}"));
+        let h = part(data, pos + 2, pos + 13);
+        if h.len() < 11 {
+            return cut_off();
+        }
+        let (pts, dts) = (u32::from_be_bytes([h[0], h[1], h[2], h[3]]), u32::from_be_bytes([h[4], h[5], h[6], h[7]]));
+        let (kind, size) = (h[8], u16::from_be_bytes([h[9], h[10]]) as usize);
+        let body = part(data, pos + 13, pos + 13 + size);
+        if body.len() < size {
+            return cut_off();
+        }
+        if kind == PCS {
+            if size < 11 {
+                return bdmv(format!("the subtitle track is damaged: the composition at byte {pos} has {size} bytes"));
+            }
+            sets.push((pts as i64 + by, vec![]));
+            open = true;
+        } else if !open {
+            return bdmv(format!("the subtitle track is damaged: the segment at byte {pos} belongs to no composition"));
+        }
+        if let Some((_, segments)) = sets.last_mut() {
+            segments.push((pts as i64, dts as i64, kind, body));
+        }
+        open = open && kind != END;
+        pos += 13 + size;
+    }
+    let Some((_, segments)) = sets.first() else { return bdmv("the subtitle track is empty") };
+    let first = segments[0].3;
+    let size = (u16::from_be_bytes([first[0], first[1]]) as i64, u16::from_be_bytes([first[2], first[3]]) as i64);
+    let composition = |k: usize| sets[k].1[0].3;
+    let mut before = sets.iter().rposition(|s| s.0 < 0).map_or(0, |k| k + 1);
+    if before > 0 && composition(before - 1)[10] != 0 {
+        // (objects are shown at 0: from the last set that starts afresh, an
+        // epoch start or an acquisition point, on)
+        before = (0..before).rev().find(|&k| composition(k)[7] & 0xC0 != 0).unwrap_or(before - 1);
+    }
+    let sets = &sets[before..];
+    let mut out = if sets.first().is_some_and(|s| s.0 <= 0) { vec![] } else { clear_set(0, size, 0, None)? };
+    for (pts, dts, kind, body) in sets.iter().flat_map(|s| &s.1) {
+        let pts = (pts + by).max(0);
+        let dts = if *dts != 0 { (dts + by).max(0) } else { 0 };
+        if pts.max(dts) > u32::MAX as i64 {
+            return bdmv(format!("a subtitle would be at {} (90 kHz); a .sup holds times up to {}", pts.max(dts), u32::MAX));
+        }
+        out.extend_from_slice(b"PG");
+        out.extend_from_slice(&(pts as u32).to_be_bytes());
+        out.extend_from_slice(&(dts as u32).to_be_bytes());
+        out.push(*kind);
+        out.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        out.extend_from_slice(body);
+    }
+    Ok(out)
+}
+
 /// The forced flag of each composition object of a .sup, in order.
 pub fn forced_flags(data: &[u8]) -> Result<Vec<bool>> {
     let (mut out, mut pos) = (Vec::new(), 0);
