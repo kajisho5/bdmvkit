@@ -1,6 +1,6 @@
 [package]
 name = "bdmvkit"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2021"
 rust-version = "1.82"
 description = "Blu-ray (BDMV) authoring: clips, menus, subtitles and the navigation files (a Rust port of the Python package, byte for byte)"

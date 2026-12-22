@@ -18,7 +18,7 @@ only to encode.
 
 日本語の説明は [README.ja.md](README.ja.md) にあります。
 
-**Status: 0.13.** Titles with chapters, sound and subtitle tracks;
+**Status: 0.14.** Titles with chapters, sound and subtitle tracks;
 playlists (in order, at random or shuffled) and play all; menus whose
 buttons start titles, chapters, playlists and other menus, switch sound and
 subtitle tracks, or open a menu on a chosen button; loop counts, end-action
@@ -38,7 +38,11 @@ subtitles (`"forced_subtitle"`). 0.12 adds titles with angles: other
 views of the same scene, switched with the remote's Angle key (with a
 break, not seamlessly: see below). 0.13 ends every clip on the disc on a
 whole aligned unit, as the format asks, and adds a title's tail: a clip
-played after it where a menu or a stop follows (both below).
+played after it where a menu or a stop follows (both below). 0.14 lets a
+title have a kind of picture and a transport rate of its own (1080p at 59.94
+for players of AVCHD Progressive), and writes discs of 2160 lines: the
+folder of an Ultra HD Blu-ray, with HEVC clips in SDR or HDR10 (both
+below).
 
 ## Why
 
@@ -132,6 +136,49 @@ title): the player keeps the number of the track a viewer chose. Titles may
 share one clip, which is on the disc once. A tail is not a chapter, a
 slideshow (`hold`) has none, and `bdmvkit.nav.tailed(program)` lists the
 titles whose tail the disc plays, before any clip exists.
+
+A title of a `Program` can also have a kind of picture of its own, and a
+transport rate of its own, as its clip information, its playlist and its
+clip's last packets then say:
+
+```python
+from bdmvkit.nav import write_program
+from bdmvkit.program import Button, Menu, Program, Title
+
+write_program(Program([
+    Title("1", "camera.m2ts", fps=(60000, 1001), video="1080p", ts_rate=28_000_000 // 8),
+    Title("2", "film.m2ts")]), "out")
+```
+
+`video="1080p"` is 1080 lines progressive at 23.976, 50 or 59.94 (25 and
+29.97 go on at twice their rate), for an AVCHD disc and its players: the
+BD-ROM format has 1080p at 23.976 and 24 only. `ts_rate` is in bytes a
+second, 6,000,000 (48 Mbit/s) unless given and at the most; a title's angles
+and tail have the title's picture and rate. The clips are H.264, as you
+encoded them: bdmvkit does not look whether they are what the title says.
+
+A `Program` with `video="2160"` is an **Ultra HD Blu-ray** folder:
+
+```python
+write_program(Program(
+    [Title("1", "film.m2ts", dynamic_range="hdr10", end="menu:main"),
+     Title("2", "extra.m2ts", fps=(60000, 1001))],
+    menus=[Menu("main", "menu.m2ts", [Button("play", "title:1"), Button("extra", "title:2")],
+                fps=(24000, 1001))],
+    first_play="menu:main", video="2160"), "out")
+```
+
+Its files are version 0300, and its clips HEVC (stream type 0x24; another is
+refused) of 3840 x 2160 at 23.976, 24, 25, 50 or 59.94, with 29.97 going on
+at 59.94. `dynamic_range` of a title or a menu is `"sdr"` or `"hdr10"`, and
+`color_space` of a title `"bt709"` or `"bt2020"` where SDR is not in BT.709
+(HDR10 is in BT.2020). A link transition has the range of the menu whose
+button plays it. The index names the range of what the disc plays first. The
+transport rate is 63.45 Mbit/s unless a title says its own `ts_rate`. The
+buttons of a menu and the subtitles are placed on 1920 x 1080
+(`formats.graphics_size("2160")`), as on a Blu-ray disc. bdmvkit's own
+encoder makes H.264 alone, so the clips are for you to encode, and a
+`disc.json` cannot ask for such a disc.
 
 A menu is a picture and its buttons. Each button is a picture of how it
 looks when selected (and, if given, when activated and before it is
@@ -282,8 +329,20 @@ How the disc is laid out:
 
 * Frame rates are 23.976 (1080p), 25 and 29.97. The last two are coded as
   progressive frames in a 1080i stream, as the format asks. A program can
-  also be 720p (23.976, 50, 59.94; 25 and 29.97 go on at twice their rate);
-  `encode_clip` makes 1080 clips.
+  also be 720p (23.976, 50, 59.94; 25 and 29.97 go on at twice their rate)
+  or 2160p, and a title 1080p at 50 and 59.94 (both above); `encode_clip`
+  makes 1080 clips.
+* A disc of 2160 lines is written from what is public: the values of
+  libbluray's `bluray.h` and `clpi_data.h` (a format, a dynamic range, a
+  colour space), and the places its public functions read them from, found
+  by changing bits of folders bdmvkit wrote and asking `bd_read_clpi`,
+  `bd_get_playlist_info` and `bd_get_disc_info`. What no public description
+  explains is written 0: `cr_flag` and `hdr_plus_flag` of a video stream,
+  `sdr_conversion_notification_flag` of a playlist. The clip type, the
+  application type and the TS type `HDMV` stay as in version 0200. The
+  folder has no keys (`AACS`), certificate or `BDSVM`: it is an unencrypted
+  one. libbluray reads and plays it; no set-top player was tried, and
+  whether one plays an unencrypted recorded disc of this kind is not known.
 * Sound is AC-3, LPCM, DTS, DTS-HD High Resolution Audio or DTS-HD Master
   Audio (a DTS-HD track above 48 kHz is marked as such over its 48 kHz core).
   A title has up to 32 sound tracks, the format's limit (a player numbers
@@ -363,7 +422,13 @@ checks the sections above name:
   chapter 1 to the title's last);
 * a language that is not three ASCII letters (ISO 639-2);
 * a menu's default that is not one of its buttons;
-* a program's `video` other than "1080" and "720";
+* a program's `video` other than "1080", "720" and "2160", and a title's
+  other than "1080", "1080p" and "720" (on a disc of 2160 lines, "2160");
+* a transport rate of 0 or less, or over 6,000,000 bytes/s (on a disc of
+  2160 lines, over 32 bits);
+* on a disc of 2160 lines, a clip whose video is not HEVC, HDR10 in BT.709,
+  and a transition that menus of SDR and of HDR10 share; HDR10 and BT.2020
+  on any other disc;
 * a clip whose picture times wrap around the 33-bit, 90 kHz clock;
 * a still menu's picture that ffmpeg cannot decode (one frame of it is
   decoded before the menu is encoded: looped, it kept ffmpeg trying for
@@ -425,6 +490,15 @@ The tests encode real clips, write a disc, and read it back with
   was in it changed, and that libbluray reads a title and its tail to the
   last packet; where a tail plays and where it does not
   (`tests/test_tail.py`);
+* that titles of 1080p at 59.94 say so, with their own transport rate, and
+  play in order (`tests/test_1080p.py`);
+* that a disc of 2160 lines has version 0300, HEVC, each of its rates, its
+  dynamic range and colour space as libbluray reads them back
+  (`tests/test_uhd_layout.py`; a playlist's needs libbluray 1.5 or newer,
+  which `BDMVKIT_LIBBLURAY=/path/to/libbluray.so` chooses), and that its
+  menu is drawn and leads to a title and back (`tests/test_uhd_menu_plays.py`);
+* that a disc that asks for none of these has the bytes 0.13.0 wrote
+  (`tests/test_uhd_old_bytes.py`);
 * the commands every kind of action, title, playlist and menu turns into;
 * that bad input stops with a `BdmvError` saying what is wrong
   (`tests/test_errors.py`).
@@ -477,7 +551,8 @@ lines (clips made byte by byte, broken ones among them, and clips encoded
 by bdmvkit with ffmpeg: 1080p and 1080i, AC-3, LPCM and DTS, 32 sound
 tracks, subtitles, a menu and a pop-up menu; programs with titles,
 chapters, playlists in order, random and shuffled, still and moving menus,
-pop-up menus, transitions, titles with angles, tails, clips of every length
+pop-up menus, transitions, titles with angles, tails, titles of 1080p at
+59.94 and transport rates of their own, discs of 2160 lines, clips of every length
 up to a whole aligned unit and every refusal of the checks; subtitle cues
 close together, forced, empty, cut short, of many colours and of bad
 colours; tracks cut and broken at every kind of segment, and one ffmpeg
