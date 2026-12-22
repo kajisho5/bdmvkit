@@ -234,9 +234,14 @@ class TestShifted(unittest.TestCase):
             start = scan_m2ts(clip).first_pts
             self.assertGreater(start, 0)
             moved = pgs.shift(after, -start)
-            shown = [(p, k, b) for p, _, k, b in segments(before) if p]
-            self.assertEqual([(p, k, b) for p, _, k, b in segments(moved) if p], shown)
-            self.assertNotEqual([(p, k, b) for p, _, k, b in segments(after) if p], shown)
+            before, moved, after = segments(before), segments(moved), segments(after)
+            self.assertEqual([s[2:] for s in moved], [s[2:] for s in before])
+            # ffmpeg puts the segments of a set one tick after the other in a
+            # clip; the composition, the first of a set, stays at its time
+            for n, (was, now) in enumerate(zip(before, moved)):
+                in_set = n - max(k for k in range(n + 1) if before[k][2] == pgs.PCS)
+                self.assertEqual(now[0], was[0] + in_set)
+            self.assertEqual({s[0] - start - m[0] for s, m in zip(after, moved)}, {0})
 
 
 if __name__ == "__main__":
