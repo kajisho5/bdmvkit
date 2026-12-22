@@ -90,6 +90,12 @@ class Title:
     # (Clips of its angles 2, 3 ...: the same scene seen otherwise, switched
     # with the remote's Angle key; `clip` is angle 1. Each is its own clip,
     # with the title's streams and the same span of picture times)
+    tail: str = None             # a clip played after it (some seconds of black and silence)
+    tail_audio: list = None      # Audio of that clip (None: the title's own)
+    # (The tail is a play item of its own at the end of what plays, where a
+    # menu or a stop follows, nav.with_tail: a player that goes on as soon as
+    # it has read the last clip then cuts the tail and not the title. Titles
+    # may share one clip)
 
 
 @dataclasses.dataclass
@@ -244,6 +250,10 @@ class Program:
                     rate_code(a.coding, a.rate)
                 except BdmvError as e:
                     raise BdmvError(f"title {t.id!r}, sound track {k}: {e.message}") from e
+            if t.tail and t.tail_audio is not None and len(t.tail_audio) != len(t.audio):
+                raise BdmvError(f"title {t.id!r}: its tail has {len(t.tail_audio)} sound tracks "
+                                f"and the title {len(t.audio)}; the track a viewer chose must "
+                                "be in both")
         for x in self.titles + self.menus:
             for k in x.prohibit:
                 if k not in KEYS:

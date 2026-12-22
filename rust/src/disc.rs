@@ -266,6 +266,8 @@ impl Disc {
                 popup_buttons: self.popup(n).map_or(vec![], |p| p.1.iter().map(button).collect()),
                 hold: false,
                 angles: t.angles.clone(),
+                tail: None,
+                tail_audio: None,
             });
         }
         let mut menus = Vec::new();

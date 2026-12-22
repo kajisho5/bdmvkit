@@ -588,6 +588,20 @@ fn button(b: &Json) -> Result<Button> {
     })
 }
 
+fn audio_tracks(t: &Json, key: &str) -> Result<Vec<Audio>> {
+    let mut audio = Vec::new();
+    for a in list(t, key)? {
+        audio.push(Audio {
+            coding: int(req(a, "coding")?, "coding")?,
+            channels: match a.get("channels") { Some(v) => int(v, "channels")?, None => 2 },
+            lang: match a.get("lang") { Some(v) => string(v, "lang")?, None => "und".into() },
+            default: flag(a, "default", false),
+            rate: match a.get("rate") { Some(v) => int(v, "rate")?, None => 48000 },
+        });
+    }
+    Ok(audio)
+}
+
 fn read_program(spec: &Json) -> Result<Program> {
     let mut titles = Vec::new();
     let Json::Arr(ts) = req(spec, "titles")? else { return type_error("titles") };
@@ -606,16 +620,7 @@ fn read_program(spec: &Json) -> Result<Program> {
             Some(Json::Arr(a)) => a.iter().map(|c| num(c, "chapters")).collect::<Result<_>>()?,
             Some(_) => return type_error("chapters"),
         };
-        let mut audio = Vec::new();
-        for a in list(t, "audio")? {
-            audio.push(Audio {
-                coding: int(req(a, "coding")?, "coding")?,
-                channels: match a.get("channels") { Some(v) => int(v, "channels")?, None => 2 },
-                lang: match a.get("lang") { Some(v) => string(v, "lang")?, None => "und".into() },
-                default: flag(a, "default", false),
-                rate: match a.get("rate") { Some(v) => int(v, "rate")?, None => 48000 },
-            });
-        }
+        let audio = audio_tracks(t, "audio")?;
         let mut subtitles = Vec::new();
         for s in list(t, "subtitles")? {
             subtitles.push(Subtitle {
@@ -632,6 +637,11 @@ fn read_program(spec: &Json) -> Result<Program> {
             popup_buttons: list(t, "popup_buttons")?.iter().map(button).collect::<Result<_>>()?,
             hold: flag(t, "hold", false),
             angles: strings(t, "angles")?,
+            tail: opt_str(t, "tail")?,
+            tail_audio: match t.get("tail_audio") {
+                Some(v) if !matches!(v, Json::Null) => Some(audio_tracks(t, "tail_audio")?),
+                _ => None,
+            },
         });
     }
     let mut playlists = Vec::new();
@@ -1093,10 +1103,11 @@ fn ig(spec_path: &str, out: &str) -> Result<String> {
 
 fn write_program(spec_path: &str, out_dir: &str, move_clips: bool) -> Result<String> {
     let spec = read_json(spec_path)?;
-    let written = nav::write_program(&read_program(&spec)?, out_dir, move_clips)?;
+    let program = read_program(&spec)?;
+    let written = nav::write_program(&program, out_dir, move_clips)?;
     let chapters: Vec<String> = written.chapters.iter().map(|c| c.to_string()).collect();
-    Ok(format!("titles {}\nplaylists {}\nchapters {}", written.titles, written.playlists.join(" "),
-               chapters.join(" ")))
+    Ok(format!("titles {}\nplaylists {}\nchapters {}\ntailed {}", written.titles, written.playlists.join(" "),
+               chapters.join(" "), nav::tailed(&program)?.join(" ")))
 }
 
 fn main() -> ExitCode {

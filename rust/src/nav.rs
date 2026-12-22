@@ -7,9 +7,9 @@ use crate::errors::{bdmv, os_error, uncaught, Result};
 use crate::formats::{video_codes, Fps, AUDIO_PID, CODING_AC3, DTS_CODINGS, PMT_PID, VIDEO_PID};
 use crate::hdmv::{self, add, goto, if_at_least, if_equal, if_not_equal, jump_object, jump_title, jump_title_reg, move_,
                   play_pl, play_pl_mark, resume, rnd, set_button, set_streams, set_subtitles, Cmd};
-use crate::m2ts::{scan_m2ts, set_stream_types, stream_pids, ClipScan};
+use crate::m2ts::{fill_last_unit, missing_packets, scan_m2ts, set_stream_types, stream_pids, ClipScan};
 use crate::playlist::{mpls, Item, Still, Track};
-use crate::program::{parse_action, transition_key, truthy, Arg, Menu, Playlist, Program, Title, TransitionKey};
+use crate::program::{parse_action, transition_key, truthy, Arg, Audio, Menu, Playlist, Program, Title, TransitionKey};
 use crate::py::{self, repr_str, Num};
 use crate::uops::mask;
 
@@ -204,6 +204,10 @@ pub struct Piece {
     pub uo: u64,
     /// clip names of angles 2, 3 ...
     pub angles: Vec<String>,
+    /// the Piece played after it (with_tail)
+    pub tail: Option<Box<Piece>>,
+    /// its chapters are marks of the playlist (a tail's are not)
+    pub marked: bool,
 }
 
 /// list[i], with Python's negative indices and IndexError.
@@ -268,13 +272,61 @@ pub fn parts_items(parts: &[(&Piece, i64, Option<i64>)]) -> Result<(Vec<Item>, V
             item.still = Still::Mode(2);
         }
         for &m in &piece.marks {
-            if item.in_time <= m && m < item.out_time {
+            if piece.marked && item.in_time <= m && m < item.out_time {
                 marks.push((k as i64, m));
             }
         }
         items.push(item);
     }
     Ok((items, marks))
+}
+
+/// Whether an end action goes on to another title (or the same again).
+fn goes_on(end: &Option<String>) -> Result<bool> {
+    Ok(PLAYS.contains(&parse_action(truthy(end).unwrap_or("stop"))?.0.as_str()))
+}
+
+/// nav.with_tail: `parts` with the last title's tail after it, when what
+/// plays goes on to a menu or a stop (`end`) and not to another title, and
+/// when it plays that title to its end (not a slideshow, which is held).
+pub fn with_tail<'b>(mut parts: Vec<(&'b Piece, i64, Option<i64>)>, end: &Option<String>)
+                     -> Result<Vec<(&'b Piece, i64, Option<i64>)>> {
+    let &(piece, _, last) = parts.last().expect("a playlist has parts");
+    if let Some(tail) = &piece.tail {
+        let cut = last.is_some_and(|l| l != 0 && l < piece.marks.len() as i64);
+        if !piece.hold && !goes_on(end)? && !cut {
+            parts.push((tail, 1, None));
+        }
+    }
+    Ok(parts)
+}
+
+/// nav.tailed: the ids of the titles whose tail the disc plays (with_tail),
+/// in the disc's order; the clips need not exist yet.
+pub fn tailed(p: &Program) -> Result<Vec<String>> {
+    let mut out: Vec<String> = Vec::new();
+    for t in &p.titles {
+        if !goes_on(&t.end)? {
+            out.push(t.id.clone());
+        }
+    }
+    if p.uses_playall() && !goes_on(&p.titles.last().unwrap().end)? {
+        out.push(p.titles.last().unwrap().id.clone());
+    }
+    for x in &p.playlists {
+        if x.order == "sequential" && !goes_on(&x.end)? {
+            let it = x.items.last().expect("a playlist the program checked");
+            let t = p.titles.iter().find(|t| t.id == it.title).expect("a title the program checked");
+            // (a chapter starts at 0 whether it is listed or not: chapter_marks)
+            let mut starts: Vec<f64> = t.chapters.iter().map(|c| c.f()).filter(|c| *c > 0.0).collect();
+            starts.sort_by(f64::total_cmp);
+            starts.dedup();
+            if it.last.filter(|l| *l != 0).is_none_or(|l| l > starts.len() as i64) {
+                out.push(t.id.clone());
+            }
+        }
+    }
+    Ok(p.titles.iter().filter(|t| out.contains(&t.id) && !t.hold).map(|t| t.id.clone()).collect())
 }
 
 // -- the navigation -----------------------------------------------------------------------
@@ -649,14 +701,28 @@ fn codes(fps: Fps, program: &Program) -> Result<(i64, i64)> {
     }
 }
 
+fn tail_audio(title: &Title) -> &[Audio] {
+    title.tail_audio.as_deref().unwrap_or(&title.audio)
+}
+
+/// What makes two titles' tails the same clip on the disc: the file, its
+/// video codes and its sound tracks.
+type TailKey = (String, (i64, i64), Vec<Track>);
+
+fn tail_key(title: &Title, tail: &str, p: &Program) -> Result<TailKey> {
+    Ok((abspath(tail), codes(title.fps, p)?, tail_audio(title).iter()
+        .map(|a| Track { coding: a.coding, channels: a.channels, lang: a.lang.clone(), rate: Some(a.rate) })
+        .collect()))
+}
+
 /// nav.audio_stream_types: [(PID, stream type)] the title's clip (or
-/// `clip`, one of its angles') needs changed so that its sound tracks are
-/// marked as the title declares them.
-pub fn audio_stream_types(title: &Title, clip: Option<&str>) -> Result<Vec<(i64, i64)>> {
+/// `clip`, one of its angles' or its tail with the tracks `audio`) needs
+/// changed so that its sound tracks are marked as the title declares them.
+pub fn audio_stream_types(title: &Title, clip: Option<&str>, audio: Option<&[Audio]>) -> Result<Vec<(i64, i64)>> {
     let clip = clip.unwrap_or(&title.clip);
     let have = stream_pids(clip, PMT_PID)?;
     let mut out = Vec::new();
-    for (k, a) in title.audio.iter().enumerate() {
+    for (k, a) in audio.unwrap_or(&title.audio).iter().enumerate() {
         let pid = AUDIO_PID + k as i64;
         let Some(got) = have.iter().find(|(p, _)| *p == pid).map(|(_, t)| *t as i64) else { continue };
         if got == a.coding {
@@ -702,6 +768,16 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         makedirs(&join(out_dir, d))?;
     }
     let stream = |name: &str| join(&join(&join(out_dir, "BDMV"), "STREAM"), &format!("{name}.m2ts"));
+    // each clip played after a title, with the first title that has it
+    let mut tails: Vec<(TailKey, &Title, &str)> = Vec::new();
+    for t in &p.titles {
+        if let Some(tail) = truthy(&t.tail) {
+            let key = tail_key(t, tail, p)?;
+            if !tails.iter().any(|(k, ..)| *k == key) {
+                tails.push((key, t, tail));
+            }
+        }
+    }
     // a clip used more than once is copied for all but its last use (moved
     // then, with `move_clips`), and not moved at all when one use is in place
     let mut transition_names: Vec<String> = p.link_transitions().into_iter().filter_map(|k| k.0).collect();
@@ -713,6 +789,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         sources.push(abspath(&p.transitions.iter().find(|(n, _)| n == key).unwrap().1));
     }
     sources.extend(p.titles.iter().flat_map(|t| t.angles.iter().map(|a| abspath(a))));
+    sources.extend(tails.iter().map(|(key, ..)| key.0.clone()));
     let in_place: Vec<String> = (1..=sources.len()).map(|k| abspath(&stream(&format!("{k:05}")))).collect();
     let uses = std::cell::RefCell::new(sources);
     let place = |src: &str, name: &str| -> Result<String> {
@@ -729,7 +806,14 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
                 copyfile(src, &dest)?
             }
         }
+        fill_last_unit(&dest)?;
         Ok(dest)
+    };
+    // the clip's scan, with the null packets place() fills its last unit with
+    let scanned = |src: &str| -> Result<ClipScan> {
+        let mut scan = scan_m2ts(src, VIDEO_PID)?;
+        scan.packets += missing_packets(scan.packets);
+        Ok(scan)
     };
     let clpi_path = |name: &str| format!("CLIPINF/{name}.clpi");
     let mut pieces: Vec<(String, Piece)> = Vec::new();
@@ -737,7 +821,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     let mut spans: Vec<(i64, i64)> = Vec::new();
     for (n, t) in p.titles.iter().enumerate() {
         let name = format!("{:05}", n + 1);
-        let scan = scan_m2ts(&t.clip, VIDEO_PID)?;
+        let scan = scanned(&t.clip)?;
         spans.push((scan.first_pts, scan.end_pts));
         let (video_format, frame_rate) = codes(t.fps, p)?;
         let audio: Vec<Track> = t.audio.iter()
@@ -750,9 +834,9 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         pieces_set(&mut pieces, t.id.clone(), Piece {
             clip: name.clone(), video_format, frame_rate, audio: audio.clone(), pg: pg.clone(), marks,
             end: scan.end_pts.div_euclid(2), ig: t.popup, hold: t.hold, still: Still::Mode(0), uo: mask(&names),
-            angles: vec![],
+            angles: vec![], tail: None, marked: true,
         });
-        let types = audio_stream_types(t, None)?;
+        let types = audio_stream_types(t, None, None)?;
         write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &audio, &pg, t.popup)?)?;
         let dest = place(&t.clip, &name)?;
         if !types.is_empty() {
@@ -785,7 +869,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     let mut loops: Vec<(String, (bool, i64))> = Vec::new();
     for (k, m) in p.menus.iter().enumerate() {
         let name = format!("{:05}", p.titles.len() + 1 + k);
-        let scan = scan_m2ts(&m.clip, VIDEO_PID)?;
+        let scan = scanned(&m.clip)?;
         let (video_format, frame_rate) = codes(m.fps.unwrap_or(fps), p)?;
         let audio = if m.music {
             vec![Track { coding: CODING_AC3, channels: 2, lang: "und".into(), rate: None }]
@@ -811,7 +895,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         pieces_set(&mut pieces, format!("menu:{}", m.id), Piece {
             clip: name.clone(), video_format, frame_rate, audio: audio.clone(), pg: vec![], marks,
             end: scan.end_pts.div_euclid(2), ig: true, hold: false, still, uo: mask(&m.prohibit),
-            angles: vec![],
+            angles: vec![], tail: None, marked: true,
         });
         match loops.iter_mut().find(|(i, _)| *i == m.id) {
             Some(e) => e.1 = (m.still, n_marks - 1),
@@ -827,13 +911,13 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     for (k, key) in names.iter().enumerate() {
         let name = format!("{:05}", first + k);
         let src = &p.transitions.iter().find(|(n, _)| n == key).unwrap().1;
-        let scan = scan_m2ts(src, VIDEO_PID)?;
+        let scan = scanned(src)?;
         let (video_format, frame_rate) = codes(fps, p)?;
         let audio = vec![Track { coding: CODING_AC3, channels: 2, lang: "und".into(), rate: None }];
         pieces_set(&mut pieces, key.clone(), Piece {
             clip: name.clone(), video_format, frame_rate, audio: audio.clone(), pg: vec![],
             marks: vec![scan.first_pts.div_euclid(2)], end: scan.end_pts.div_euclid(2), ig: false, hold: false,
-            still: Still::Mode(0), uo: 0, angles: vec![],
+            still: Still::Mode(0), uo: 0, angles: vec![], tail: None, marked: true,
         });
         write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &audio, &[], false)?)?;
         place(src, &name)?;
@@ -845,7 +929,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         for (i, src) in t.angles.iter().enumerate() {
             let name = format!("{k:05}");
             k += 1;
-            let scan = scan_m2ts(src, VIDEO_PID)?;
+            let scan = scanned(src)?;
             if (scan.first_pts, scan.end_pts) != (first_pts, end_pts) {
                 let s = |x: i64| format!("{:.3}", x as f64 / 90000.0);
                 return bdmv(format!("title {}: angle {} ({src}) has pictures from {} s to {} s, angle 1 from {} s \
@@ -855,7 +939,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
             let piece = pieces_get(&pieces, &t.id)?.clone();
             write_both(out_dir, &clpi_path(&name),
                        &clpi(&scan, piece.video_format, piece.frame_rate, &piece.audio, &piece.pg, false)?)?;
-            let types = audio_stream_types(t, Some(src))?;
+            let types = audio_stream_types(t, Some(src), None)?;
             let dest = place(src, &name)?;
             if !types.is_empty() {
                 set_stream_types(&dest, &types, PMT_PID, 1 << 22)?;
@@ -865,8 +949,37 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
             }
         }
     }
+    // the tails' clips, after the angles: one for all the titles that share it
+    let mut placed = Vec::new();
+    for (key, t, src) in &tails {
+        let name = format!("{k:05}");
+        k += 1;
+        let scan = scanned(src)?;
+        let (video_format, frame_rate) = codes(t.fps, p)?;
+        write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &key.2, &[], false)?)?;
+        let types = audio_stream_types(t, Some(src), Some(tail_audio(t)))?;
+        let dest = place(src, &name)?;
+        if !types.is_empty() {
+            set_stream_types(&dest, &types, PMT_PID, 1 << 22)?;
+        }
+        placed.push((name, scan.first_pts, scan.end_pts));
+    }
+    for t in &p.titles {
+        if let Some(tail) = truthy(&t.tail) {
+            let key = tail_key(t, tail, p)?;
+            let (name, first_pts, end_pts) = &placed[tails.iter().position(|(x, ..)| *x == key).unwrap()];
+            if let Some((_, piece)) = pieces.iter_mut().find(|(id, _)| *id == t.id) {
+                piece.tail = Some(Box::new(Piece {
+                    clip: name.clone(), video_format: piece.video_format, frame_rate: piece.frame_rate,
+                    audio: key.2.clone(), pg: vec![], marks: vec![first_pts.div_euclid(2)],
+                    end: end_pts.div_euclid(2), ig: false, hold: false, still: Still::Mode(0), uo: piece.uo,
+                    angles: vec![], tail: None, marked: false,
+                }));
+            }
+        }
+    }
     let nav = Navigation::new(p)?;
-    for (n, (kind, ident, _)) in nav.titles.iter().enumerate() {
+    for (n, (kind, ident, end)) in nav.titles.iter().enumerate() {
         let id = match ident {
             Ident::Str(s) => s.clone(),
             _ => String::new(),
@@ -894,6 +1007,8 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
                 v
             }
         };
+        let in_order = *kind != "playlist" || p.playlist(&id).order == "sequential";
+        let parts = if PLAYS.contains(kind) && in_order { with_tail(parts, end)? } else { parts };
         let (items, marks) = parts_items(&parts)?;
         // a title's or a menu's keys are off for its whole playlist
         let whole = match *kind {

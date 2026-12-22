@@ -14,7 +14,7 @@ This driver adds, for them:
   `m2ts.set_stream_types`, the clip changed in place;
 * `program SPEC.json OUT [--move]`: `nav.write_program` for the
   `program.Program` a JSON file describes (its clips copied, or moved,
-  into OUT/BDMV/STREAM); prints what it returns;
+  into OUT/BDMV/STREAM); prints what it returns, and `nav.tailed`;
 * `sup SPEC.json OUT`: a subtitle track as oncemore's build makes it
   (pgs.timeline over the cues, pgs.indexed and pgs.palette for a text cue's
   RGBA frame, pgs.picture_palette for a picture cue's own colours, then
@@ -37,7 +37,7 @@ The JSON of `program`: {"titles": [TITLE], "playlists": [{"id", "items":
 "clip", "fps": [num, den], "chapters", "audio": [{"coding", "channels",
 "lang", "default", "rate"}], "subtitles": [{"lang", "default", "forced"}],
 "end", "prohibit", "popup", "popup_buttons": [BUTTON], "hold", "angles":
-[clip]}, a BUTTON
+[clip], "tail": clip, "tail_audio": as "audio"}, a BUTTON
 {"id", "action", "audio", "subtitle", "transition", "override"}; ids and
 clips are required, every other key may be left out (the dataclasses'
 defaults).
@@ -104,16 +104,21 @@ def _button(b):
                           b.get("override"))
 
 
+def _audio(tracks):
+    return [program.Audio(a["coding"], a.get("channels", 2), a.get("lang", "und"), bool(a.get("default", False)),
+                          a.get("rate", 48000)) for a in tracks]
+
+
 def _program(spec):
     titles = [program.Title(
         t["id"], t["clip"], _fps(t.get("fps", [24000, 1001])), list(t.get("chapters", [0.0])),
-        [program.Audio(a["coding"], a.get("channels", 2), a.get("lang", "und"), bool(a.get("default", False)),
-                       a.get("rate", 48000)) for a in t.get("audio", [])],
+        _audio(t.get("audio", [])),
         [program.Subtitle(s.get("lang", "und"), bool(s.get("default", False)), bool(s.get("forced", False)))
          for s in t.get("subtitles", [])],
         t.get("end"), list(t.get("prohibit", [])), bool(t.get("popup", False)),
         [_button(b) for b in t.get("popup_buttons", [])], bool(t.get("hold", False)),
-        list(t.get("angles", []))) for t in spec["titles"]]
+        list(t.get("angles", [])), t.get("tail"),
+        None if t.get("tail_audio") is None else _audio(t["tail_audio"])) for t in spec["titles"]]
     playlists = [program.Playlist(p["id"], [program.PlaylistItem(i["title"], i.get("first", 1), i.get("last"))
                                             for i in p["items"]], p.get("order", "sequential"), p.get("end"))
                  for p in spec.get("playlists", [])]
@@ -128,9 +133,10 @@ def _program(spec):
 def write_program(args):
     with open(args.spec, encoding="utf-8") as f:
         spec = json.load(f)
-    out = nav.write_program(_program(spec), args.out, move=args.move)
+    made = _program(spec)
+    out = nav.write_program(made, args.out, move=args.move)
     print("\n".join([f"titles {out['titles']}", "playlists " + " ".join(out["playlists"]),
-                     "chapters " + " ".join(map(str, out["chapters"]))]))
+                     "chapters " + " ".join(map(str, out["chapters"])), "tailed " + " ".join(nav.tailed(made))]))
 
 
 def _json(path):

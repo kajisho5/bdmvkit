@@ -1,7 +1,7 @@
 {
   "skill_id": "bdmvkit",
   "id": "bdmvkit",
-  "version": "0.12.0",
+  "version": "0.13.0",
   "contract_version": "1.0",
   "provides": [
     {
