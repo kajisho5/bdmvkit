@@ -129,6 +129,28 @@ class TestReady(Ready):
         self.assertEqual(marks(self.disc("PLAYLIST", "00001.mpls")),
                          [(0, k[0]), (0, k[1]), (1, k[2] + 1000), (2, k[5])])
 
+    def test_the_clips_of_the_folder_it_is_written_into(self):
+        # the second clip of a disc first: the first would be gone before it is read
+        os.makedirs(self.path("out", "BDMV", "STREAM"))
+        end = self.keys[3][0] // 2
+        cut = cut_clip(self.clip, self.clpi, self.info.start, end, self.path("cut.m2ts"))
+        one, two = (self.make(f"out/BDMV/STREAM/0000{k}.m2ts", self.read(name))
+                    for k, name in ((1, "c.m2ts"), (2, "cut.m2ts")))
+        data = self.disc("STREAM", "00001.m2ts"), self.disc("STREAM", "00002.m2ts")
+        a, b = self.piece(clip=one), self.piece(self.info.start, end, clip=two, clpi=cut.clpi)
+        other = self.make("other.m2ts", plain_clip(gops=1))
+        for titles in ((self.title(b), self.title(a, id="2")), (self.title(b, a),), (Title("1", other), self.title(a, id="2"))):
+            for move in (False, True):
+                with self.subTest(titles=len(titles), move=move), self.assertRaises(BdmvError) as e:
+                    write_program(Program(list(titles)), self.path("out"), move=move)
+                self.assertIn(f"{one} is in the folder this disc is written into", e.exception.message)
+                self.assertEqual((self.disc("STREAM", "00001.m2ts"), self.disc("STREAM", "00002.m2ts")), data)
+        # (where each stays what it is, or is read first, it is written)
+        self.write(self.title(a), self.title(b, id="2"))
+        self.assertEqual((self.disc("STREAM", "00001.m2ts"), self.disc("STREAM", "00002.m2ts")), data)
+        self.write(self.title(b), self.title(b, id="2"))
+        self.assertEqual((self.disc("STREAM", "00001.m2ts"), self.disc("STREAM", "00002.m2ts")), (data[1], data[1]))
+
     def test_a_clip_shared_by_two_titles(self):
         k = [p // 2 for p, _, _ in self.keys]
         self.write(self.title(self.piece(k[0], k[3])), self.title(self.piece(k[3], k[5]), id="2"))

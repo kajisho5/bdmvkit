@@ -618,6 +618,19 @@ def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
         "spec.json": json.dumps({"titles": [T("1", "o/BDMV/STREAM/00001.m2ts"),
                                             T("2", "o/BDMV/STREAM/00001.m2ts")]}).encode(),
         "o/BDMV/STREAM/00001.m2ts": clips["a.m2ts"]})
+    at = [f"o/BDMV/STREAM/{k:05d}.m2ts" for k in range(1, 5)]
+    disc_clips = {at[0]: clips["a.m2ts"], at[1]: clips["b.m2ts"]}
+    for name, spec in (
+            ("two titles", {"titles": [T("1", at[1]), T("2", at[0])]}),
+            ("a title and an angle", {"titles": [T("1", at[1], angles=[f"x/../{at[0]}"])]}),
+            ("a tail", {"titles": [T("1", at[1], tail=at[0])]}),
+            ("a menu", {"titles": [T("1", at[1])], "menus": [{**menu, "clip": at[0]}]}),
+            ("no clip there", {"titles": [T("1", at[1]), T("2", at[3]), T("3", at[2])]}),
+            ("read before", {"titles": [T("1", at[1]), T("2", at[1])]}),
+            ("another number", {"titles": [T("1", at[0]), T("2", at[0]), T("3", at[1])]})):
+        for argv in ([], ["--move"]):
+            yield f"program, over the disc's own clips: {name} {argv}", Case(
+                ["program", "spec.json", "o", *argv], {"spec.json": json.dumps(spec).encode(), **disc_clips})
     yield "program, a language not of three letters", prog(clips, [T("1", audio=[{"coding": AC3, "lang": "en"}],
                                                                      subtitles=[{"lang": "jpnx"}])])
     yield "program, a language not ASCII", prog(clips, [T("1", subtitles=[{"lang": "j\u00e9n"}])])
@@ -1722,6 +1735,19 @@ def tool_cases(fx):
     yield "disc, a refusal before anything moves", disc({"titles": [t24, {**forced, "forced_subtitle": 3}]},
                                                        "--move")
     yield "disc, a missing clip moved", disc({"titles": [{"clip": "nothing.m2ts"}]}, "--move")
+    # written into the folder its clips are in
+    inside = [f"out/BDMV/STREAM/{k:05d}.m2ts" for k in range(1, 4)]
+    for name, spec in (
+            ("a title's", {"titles": [t24, {**t24, "clip": inside[0]}]}),
+            ("a menu made over a title's", {"titles": [{**t24, "clip": inside[1]}], "menus": [main]}),
+            ("a pop-up menu made over a title's", {"titles": [{**t24, "popup": {"buttons": [btn]}},
+                                                              {**t24, "clip": inside[0]}]}),
+            ("a title over an angle", {"titles": [{**t24, "angles": [inside[0]]}]}),
+            ("a menu's background", {"titles": [t24, t24], "menus": [{**main, "background": inside[2]}]}),
+            ("one left where it is", {"titles": [{**t24, "clip": inside[0]}, t24]})):
+        case = disc(spec, "--fast")
+        case.files.update({path_: clips["p24.m2ts"] for path_ in inside})
+        yield f"disc, over its own clips: {name}", case
     # multi-angle titles (each angle a clip of the title's length and tracks)
     angles = {"clip": "p24.m2ts", "chapters": [0, 1, 2], "angles": ["p24.m2ts", "p24.m2ts"]}
     yield "build, a title with angles", build({"titles": [angles, {"clip": "two.m2ts", "audio": [

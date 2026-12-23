@@ -299,6 +299,26 @@ impl Disc {
         })
     }
 
+    /// Disc._check_overwritten: nav::check_overwritten for all that write
+    /// does: the menus' clips and those with a pop-up menu are made in
+    /// `out_dir` before write_program puts the others there.
+    fn check_overwritten(&self, out_dir: &str) -> Result<()> {
+        let mut plan: Vec<(&str, Option<usize>)> = Vec::new();
+        let n = self.titles.len();
+        for (k, m) in self.menus.iter().enumerate() {
+            plan.extend([("", Some(n + 1 + k)), (&m.background, None)]);
+            plan.extend(m.music.as_deref().filter(|x| !x.is_empty()).map(|x| (x, None)));
+        }
+        for (n, ..) in &self.popups {
+            plan.extend([("", Some(*n)), (&self.titles[n - 1].clip, None)]);
+        }
+        plan.extend(self.titles.iter().enumerate().filter(|(k, _)| self.popup(k + 1).is_none())
+                    .map(|(k, t)| (t.clip.as_str(), Some(k + 1))));
+        plan.extend(self.titles.iter().flat_map(|t| &t.angles).enumerate()
+                    .map(|(k, a)| (a.as_str(), Some(n + self.menus.len() + 1 + k))));
+        nav::check_overwritten(&plan, out_dir)
+    }
+
     /// Disc.write: the BDMV folder in `out_dir`, the menus' clips encoded.
     pub fn write(&self, out_dir: &str, move_clips: bool, play_all: bool, fast: bool) -> Result<Written> {
         if self.titles.is_empty() {
@@ -311,6 +331,7 @@ impl Disc {
         }
         let nav_prog = prog.clone();
         let nav = Navigation::new(&nav_prog)?;
+        self.check_overwritten(out_dir)?;
         nav::makedirs(&join(&join(out_dir, "BDMV"), "STREAM"))?;
         let stream = |k: usize| join(&join(&join(out_dir, "BDMV"), "STREAM"), &format!("{k:05}.m2ts"));
         for (k, m) in self.menus.iter().enumerate() {

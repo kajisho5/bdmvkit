@@ -392,10 +392,67 @@ def _title_stream(title, program):
     return video_stream(program.video, title.dynamic_range, title.color_space)
 
 
+def _file(path):
+    """What tells one file from another, whatever the path to it."""
+    try:
+        s = os.stat(path)
+    except OSError:
+        return os.path.abspath(path)
+    return s.st_dev, s.st_ino
+
+
+def check_overwritten(plan, out_dir):
+    """BdmvError when a clip of `plan`, [(a file, the number it is written
+    under in `out_dir`, or None when it is only read)] in the order this
+    happens, would be written over one that is still to be read."""
+    plan = [(src, _file(src), number) for src, number in plan]
+    for k, (_, own, number) in enumerate(plan):
+        if number is None:
+            continue
+        name = f"{number:05d}.m2ts"
+        there = _file(os.path.join(out_dir, "BDMV", "STREAM", name))
+        src = next((s for s, f, _ in plan[k + 1:] if f == there), None)
+        if src is not None and own != there:
+            raise BdmvError(f"{src} is in the folder this disc is written into, where the disc's own clip {name} "
+                            "would be written over it before it is read; write the disc into another folder")
+
+
+def _plan(p, tails):
+    """[(a clip of the Program `p`, the number it gets, whether it is used as
+    it is)], in the order they are written: the titles', the menus', the
+    transitions', the angles', the tails' (`tails`), then the later clips of
+    titles of ready ones. A clip used as it is that several pieces play is
+    on the disc once."""
+    out, seen, k = [], set(), 0
+
+    def ready(piece, number):
+        if _ready_key(piece) in seen:
+            return False
+        seen.add(_ready_key(piece))
+        out.append((piece.clip, number, True))
+        return True
+
+    for k, t in enumerate(p.titles, 1):
+        if t.ready:
+            ready(t.ready[0], k)
+        else:
+            out.append((t.clip, k, False))
+    for k, src in enumerate([m.clip for m in p.menus] +
+                            [p.transitions[key] for key in sorted({key[0] for key in p.link_transitions})] +
+                            [a for t in p.titles for a in t.angles] + [t.tail for t in tails], k + 1):
+        out.append((src, k, False))
+    for t in p.titles:
+        for piece in t.ready:
+            k += ready(piece, k + 1)
+    return out
+
+
 def write_program(program, out_dir, move=True):
     """Write `program` as the BDMV folder in `out_dir`: the clips go into
-    BDMV/STREAM (moved, or copied when `move` is false). Returns {"titles",
-    "playlists", "chapters"}."""
+    BDMV/STREAM (moved, or copied when `move` is false). `out_dir` is another
+    folder than that of a disc the clips are on: a clip that would be written
+    over one still to be read is refused, before anything is written. Returns
+    {"titles", "playlists", "chapters"}."""
     program.check()
     p = program
     infos = {t.id: _ready_infos(t, p.video) for t in p.titles if t.ready}
@@ -406,31 +463,26 @@ def write_program(program, out_dir, move=True):
     for t in p.titles:
         if t.tail:
             tails.setdefault(_tail_key(t, p), t)
-    sources = [t.clip for t in p.titles if not t.ready] + [m.clip for m in p.menus] + \
-        [p.transitions[key] for key in sorted({key[0] for key in p.link_transitions})] + \
-        [a for t in p.titles for a in t.angles] + [t.tail for t in tails.values()]
+    plan = _plan(p, tails.values())
+    check_overwritten([(src, number) for src, number, _ in plan], out_dir)
     if p.video == "2160":
-        for src in sources:
-            _check_hevc(src)
-    # (a clip used as it is that several pieces play is on the disc once)
-    pieces_ready = [r for t in p.titles for r in t.ready]
-    slots = len(sources) + len(pieces_ready)
-    sources += [path for path, _ in dict.fromkeys(_ready_key(r) for r in pieces_ready)]
+        for src, _, ready in plan:
+            if not ready:
+                _check_hevc(src)
     ready_marks = {t.id: _ready_marks(t, infos[t.id]) for t in p.titles if t.ready}
     for d in DIRS:
         os.makedirs(os.path.join(out_dir, d), exist_ok=True)
     version, disc_ts_rate = formats.version(p.video), formats.ts_rate(p.video)
     uses = {}
-    for src in sources:
-        uses[os.path.abspath(src)] = uses.get(os.path.abspath(src), 0) + 1
-    in_place = {os.path.abspath(os.path.join(out_dir, "BDMV", "STREAM", f"{k:05d}.m2ts"))
-                for k in range(1, slots + 1)}
+    for src, _, _ in plan:
+        uses[_file(src)] = uses.get(_file(src), 0) + 1
+    in_place = {_file(os.path.join(out_dir, "BDMV", "STREAM", f"{k:05d}.m2ts")) for _, k, _ in plan}
 
     def clip(src, name, ts_rate=disc_ts_rate, fill=True):
         dest = os.path.join(out_dir, "BDMV", "STREAM", f"{name}.m2ts")
-        full = os.path.abspath(src)
+        full = _file(src)
         uses[full] -= 1
-        if full != os.path.abspath(dest):
+        if full != _file(dest):
             if move and not uses[full] and full not in in_place:
                 shutil.move(src, dest)
             else:

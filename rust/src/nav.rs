@@ -950,8 +950,99 @@ fn pieces_set(pieces: &mut Vec<(String, Piece)>, key: String, piece: Piece) {
     }
 }
 
+/// nav._file: what tells one file from another, whatever the path to it.
+#[derive(Clone, Debug, PartialEq)]
+enum FileId {
+    #[cfg(unix)]
+    Inode(u64, u64),
+    Path(String),
+}
+
+#[cfg(unix)]
+fn file_id(path: &str) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    match std::fs::metadata(path) {
+        Ok(m) => FileId::Inode(m.dev(), m.ino()),
+        Err(_) => FileId::Path(abspath(path)),
+    }
+}
+
+#[cfg(not(unix))]
+fn file_id(path: &str) -> FileId {
+    FileId::Path(std::fs::canonicalize(path).map_or_else(|_| abspath(path), |p| p.to_string_lossy().into_owned()))
+}
+
+/// The clip of the number `k` in `out_dir`.
+fn stream_path(out_dir: &str, k: usize) -> String {
+    join(&join(&join(out_dir, "BDMV"), "STREAM"), &format!("{k:05}.m2ts"))
+}
+
+/// nav.check_overwritten: an error when a clip of `plan`, [(a file, the
+/// number it is written under in `out_dir`, or None when it is only read)] in
+/// the order this happens, would be written over one that is still to be read.
+pub(crate) fn check_overwritten(plan: &[(&str, Option<usize>)], out_dir: &str) -> Result<()> {
+    let files: Vec<FileId> = plan.iter().map(|(src, _)| file_id(src)).collect();
+    for (i, (_, number)) in plan.iter().enumerate() {
+        let Some(k) = *number else { continue };
+        let there = file_id(&stream_path(out_dir, k));
+        if files[i] == there {
+            continue;
+        }
+        if let Some(j) = files[i + 1..].iter().position(|f| *f == there) {
+            return bdmv(format!("{} is in the folder this disc is written into, where the disc's own clip {k:05}.m2ts \
+                                 would be written over it before it is read; write the disc into another folder",
+                                plan[i + 1 + j].0));
+        }
+    }
+    Ok(())
+}
+
+/// nav._plan: [(a clip of the program, the number it gets, whether it is used
+/// as it is)], in the order they are written: the titles', the menus', the
+/// transitions' (`transitions`), the angles', the tails' (`tails`), then the
+/// later clips of titles of ready ones. A clip used as it is that several
+/// pieces play is on the disc once.
+fn plan<'a>(p: &'a Program, transitions: &[String], tails: &[&'a str]) -> Vec<(&'a str, usize, bool)> {
+    let mut out: Vec<(&str, usize, bool)> = Vec::new();
+    let mut seen: Vec<(String, &[u8])> = Vec::new();
+    let mut new = |piece: &'a ReadyPiece| {
+        let key = ready_key(piece);
+        let new = !seen.contains(&key);
+        if new {
+            seen.push(key);
+        }
+        new
+    };
+    for (k, t) in p.titles.iter().enumerate() {
+        match t.ready.first() {
+            None => out.push((&t.clip, k + 1, false)),
+            Some(piece) if new(piece) => out.push((&piece.clip, k + 1, true)),
+            Some(_) => {}
+        }
+    }
+    let mut k = p.titles.len();
+    let others = p.menus.iter().map(|m| m.clip.as_str())
+        .chain(transitions.iter().map(|key| p.transitions.iter().find(|(n, _)| n == key).unwrap().1.as_str()))
+        .chain(p.titles.iter().flat_map(|t| t.angles.iter().map(|a| a.as_str())))
+        .chain(tails.iter().copied());
+    for src in others {
+        k += 1;
+        out.push((src, k, false));
+    }
+    for piece in p.titles.iter().flat_map(|t| &t.ready) {
+        if new(piece) {
+            k += 1;
+            out.push((&piece.clip, k, true));
+        }
+    }
+    out
+}
+
 /// nav.write_program: `program` as the BDMV folder in `out_dir`; the clips
 /// go into BDMV/STREAM (moved, or copied when `move_clips` is false).
+/// `out_dir` is another folder than that of a disc the clips are on: a clip
+/// that would be written over one still to be read is refused, before
+/// anything is written.
 pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Written> {
     p.check()?;
     let infos: Vec<Vec<ClipInfo>> = p.titles.iter().map(|t| ready_infos(t, &p.video)).collect::<Result<_>>()?;
@@ -972,25 +1063,11 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     let mut transition_names: Vec<String> = p.link_transitions().into_iter().filter_map(|k| k.0).collect();
     transition_names.sort();
     transition_names.dedup();
-    let mut sources: Vec<&str> = p.titles.iter().filter(|t| t.ready.is_empty()).map(|t| t.clip.as_str()).collect();
-    sources.extend(p.menus.iter().map(|m| m.clip.as_str()));
-    for key in &transition_names {
-        sources.push(&p.transitions.iter().find(|(n, _)| n == key).unwrap().1);
-    }
-    sources.extend(p.titles.iter().flat_map(|t| t.angles.iter().map(|a| a.as_str())));
-    sources.extend(tails.iter().map(|(_, _, tail)| *tail));
+    let sources = plan(p, &transition_names, &tails.iter().map(|(_, _, tail)| *tail).collect::<Vec<_>>());
+    check_overwritten(&sources.iter().map(|(src, k, _)| (*src, Some(*k))).collect::<Vec<_>>(), out_dir)?;
     if p.video == "2160" {
-        for src in &sources {
+        for (src, ..) in sources.iter().filter(|(_, _, ready)| !ready) {
             check_hevc(src)?;
-        }
-    }
-    // (a clip used as it is that several pieces play is on the disc once)
-    let mut keys: Vec<(String, &[u8])> = Vec::new();
-    let mut slots = sources.len();
-    for piece in p.titles.iter().flat_map(|t| &t.ready) {
-        slots += 1;
-        if !keys.contains(&ready_key(piece)) {
-            keys.push(ready_key(piece));
         }
     }
     let mut ready_at = Vec::new();
@@ -1000,18 +1077,16 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     for d in DIRS {
         makedirs(&join(out_dir, d))?;
     }
-    let mut sources: Vec<String> = sources.into_iter().map(abspath).collect();
-    sources.extend(keys.into_iter().map(|(path, _)| path));
-    let in_place: Vec<String> = (1..=slots).map(|k| abspath(&stream(&format!("{k:05}")))).collect();
-    let uses = std::cell::RefCell::new(sources);
+    let in_place: Vec<FileId> = sources.iter().map(|(_, k, _)| file_id(&stream_path(out_dir, *k))).collect();
+    let uses = std::cell::RefCell::new(sources.iter().map(|(src, ..)| file_id(src)).collect::<Vec<_>>());
     let put = |src: &str, name: &str| -> Result<String> {
         let dest = stream(name);
-        let full = abspath(src);
+        let full = file_id(src);
         let mut uses = uses.borrow_mut();
         let k = uses.iter().position(|s| *s == full).unwrap();
         uses.remove(k);
         let last_use = !uses.contains(&full);
-        if full != abspath(&dest) {
+        if full != file_id(&dest) {
             if move_clips && last_use && !in_place.contains(&full) {
                 move_file(src, &dest)?
             } else {
