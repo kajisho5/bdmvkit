@@ -737,14 +737,43 @@ impl<'a> Navigation<'a> {
     }
 }
 
-/// The codes of pictures at `fps`, of a title's own kind `video` or the
-/// program's.
-fn codes(fps: Fps, program: &Program, video: &Option<String>) -> Result<(i64, i64)> {
-    let video = truthy(video).unwrap_or(&program.video);
+/// nav._codes: the codes of pictures at `fps` of the kind `video`; `whose`
+/// they are and `why` they have that rate, for the error when there are none.
+fn codes(fps: Fps, video: &str, whose: String, why: &str) -> Result<(i64, i64)> {
     match video_codes(fps, video) {
         Some(c) => Ok(c),
-        None => bdmv(format!("{}/{} fps has no Blu-ray {video} format", fps.0, fps.1)),
+        None => bdmv(format!("{whose}: {}/{} fps has no Blu-ray {video} format{why}", fps.0, fps.1)),
     }
+}
+
+/// nav._title_codes: the codes of a title's clips; of a title of ready clips,
+/// those of its tail: the last of these clips' own, unless the title says
+/// another rate or kind of picture. (`fps` is never missing here:
+/// ready_picture gives what such a title takes when nobody says it.)
+fn title_codes(t: &Title, p: &Program) -> Result<(i64, i64)> {
+    if let (Some(last), None) = (t.ready.last(), truthy(&t.video)) {
+        if ready_rate(last).is_some_and(|r| r.0.f() == t.fps.0.f() && r.1.f() == t.fps.1.f()) {
+            let codes = ready_video(last)[1] as i64;
+            return Ok((codes >> 4, codes & 15));
+        }
+    }
+    codes(t.fps, truthy(&t.video).unwrap_or(&p.video), format!("title {}", repr_str(&t.id)), "")
+}
+
+/// nav._menu_codes; `fps`: the rate of the menus that say none.
+fn menu_codes(m: &Menu, p: &Program, fps: Fps) -> Result<(i64, i64)> {
+    let why = if m.fps.is_some() || p.fps.is_some() { "" } else {
+        " (the first title's rate, as neither the menu nor the Program gives one: set Menu.fps or Program.fps)"
+    };
+    codes(m.fps.unwrap_or(fps), &p.video, format!("menu {}", repr_str(&m.id)), why)
+}
+
+/// nav._transition_codes: of the clip of the transition `name`.
+fn transition_codes(name: &str, p: &Program, fps: Fps) -> Result<(i64, i64)> {
+    let why = if p.fps.is_some() { "" } else {
+        " (the first title's rate, as the Program gives none: set Program.fps)"
+    };
+    codes(fps, &p.video, format!("transition {}", repr_str(name)), why)
 }
 
 /// What a title's clips (its own, its angles', its tail) say of themselves.
@@ -794,9 +823,21 @@ fn ready_video(piece: &ReadyPiece) -> &[u8] {
     &piece.streams.iter().find(|s| s.kind() == Some("video")).expect("its video is listed").attributes
 }
 
-/// The rate of a title's ready clips, or None.
-fn ready_rate(title: &Title) -> Option<Fps> {
-    formats::rate_of(ready_video(title.ready.first()?)[1] as i64 & 15)
+/// The rate of a ready clip, or None.
+fn ready_rate(piece: &ReadyPiece) -> Option<Fps> {
+    formats::rate_of(ready_video(piece)[1] as i64 & 15)
+}
+
+/// What the tail after the ready clip `last` is like when nobody says it (the
+/// Python Title's fps, dynamic_range and color_space left out): the clip's
+/// rate, and on a disc of 2160 lines (`video`) its dynamic range and, where
+/// they do not say it, its colour space. (HDR10 is the one bdmvkit writes:
+/// its picture is in what other kinds add to.)
+pub fn ready_picture(last: &ReadyPiece, video: &str) -> (Option<Fps>, &'static str, Option<&'static str>) {
+    let have = last.streams.iter().find(|s| s.kind() == Some("video")).map_or(&[][..], |s| &s.attributes);
+    let colours = if video == "2160" { have.get(2).copied().unwrap_or(0) } else { 0 };
+    (have.get(1).and_then(|c| formats::rate_of(*c as i64 & 15)), if colours >> 4 != 0 { "hdr10" } else { "sdr" },
+     (colours & 15 == 2).then_some("bt2020"))
 }
 
 /// nav.check_ready: whether the ReadyPiece can go as it is on a disc of the
@@ -902,7 +943,7 @@ type TailKey = (String, (i64, i64), Vec<Track>, VideoStream, i64);
 
 fn tail_key(title: &Title, tail: &str, p: &Program) -> Result<TailKey> {
     let stream = title_stream(title, p);
-    Ok((abspath(tail), codes(title.fps, p, &title.video)?, tail_audio(title).iter()
+    Ok((abspath(tail), title_codes(title, p)?, tail_audio(title).iter()
         .map(|a| Track { coding: a.coding, channels: a.channels, lang: a.lang.clone(), rate: Some(a.rate) })
         .collect(), stream.video, stream.ts_rate))
 }
@@ -1040,14 +1081,29 @@ fn plan<'a>(p: &'a Program, transitions: &[String], tails: &[&'a str]) -> Vec<(&
 }
 
 /// nav.write_program: `program` as the BDMV folder in `out_dir`; the clips
-/// go into BDMV/STREAM (moved, or copied when `move_clips` is false).
+/// go into BDMV/STREAM (moved, or copied when `move_clips` is false; those
+/// used as they are too, Title::ready: a caller whose clips are another
+/// disc's own wants them copied, as Python does unless it is told).
 /// `out_dir` is another folder than that of a disc the clips are on: a clip
 /// that would be written over one still to be read is refused, before
 /// anything is written.
 pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Written> {
     p.check()?;
     let infos: Vec<Vec<ClipInfo>> = p.titles.iter().map(|t| ready_infos(t, &p.video)).collect::<Result<_>>()?;
-    let fps = p.fps.or_else(|| ready_rate(&p.titles[0])).unwrap_or(p.titles[0].fps);
+    let fps = p.fps.or_else(|| ready_rate(p.titles[0].ready.first()?)).unwrap_or(p.titles[0].fps);
+    let mut transition_names: Vec<String> = p.link_transitions().into_iter().filter_map(|k| k.0).collect();
+    transition_names.sort();
+    transition_names.dedup();
+    // (every rate, before a clip is moved)
+    for t in p.titles.iter().filter(|t| truthy(&t.tail).is_some() || t.ready.is_empty()) {
+        title_codes(t, p)?;
+    }
+    for m in &p.menus {
+        menu_codes(m, p, fps)?;
+    }
+    for name in &transition_names {
+        transition_codes(name, p, fps)?;
+    }
     let stream = |name: &str| join(&join(&join(out_dir, "BDMV"), "STREAM"), &format!("{name}.m2ts"));
     // each clip played after a title, with the first title that has it
     let mut tails: Vec<(TailKey, &Title, &str)> = Vec::new();
@@ -1061,9 +1117,6 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     }
     // a clip used more than once is copied for all but its last use (moved
     // then, with `move_clips`), and not moved at all when one use is in place
-    let mut transition_names: Vec<String> = p.link_transitions().into_iter().filter_map(|k| k.0).collect();
-    transition_names.sort();
-    transition_names.dedup();
     let sources = plan(p, &transition_names, &tails.iter().map(|(_, _, tail)| *tail).collect::<Vec<_>>());
     check_overwritten(&sources.iter().map(|(src, k, _)| (*src, Some(*k))).collect::<Vec<_>>(), out_dir)?;
     if p.video == "2160" {
@@ -1139,7 +1192,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         }
         let scan = scanned(&t.clip)?;
         spans.push((scan.first_pts, scan.end_pts));
-        let (video_format, frame_rate) = codes(t.fps, p, &t.video)?;
+        let (video_format, frame_rate) = title_codes(t, p)?;
         let stream = title_stream(t, p);
         let audio: Vec<Track> = t.audio.iter()
             .map(|a| Track { coding: a.coding, channels: a.channels, lang: a.lang.clone(), rate: Some(a.rate) })
@@ -1187,7 +1240,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     for (k, m) in p.menus.iter().enumerate() {
         let name = format!("{:05}", p.titles.len() + 1 + k);
         let scan = scanned(&m.clip)?;
-        let (video_format, frame_rate) = codes(m.fps.unwrap_or(fps), p, &None)?;
+        let (video_format, frame_rate) = menu_codes(m, p, fps)?;
         let stream = menu_stream(&m.dynamic_range, p);
         let audio = if m.music {
             vec![Track { coding: CODING_AC3, channels: 2, lang: "und".into(), rate: None }]
@@ -1223,14 +1276,11 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         place(&m.clip, &name, stream.ts_rate)?;
     }
     let first = p.titles.len() + p.menus.len() + 1;
-    let mut names: Vec<String> = p.link_transitions().into_iter().filter_map(|k| k.0).collect();
-    names.sort();
-    names.dedup();
-    for (k, key) in names.iter().enumerate() {
+    for (k, key) in transition_names.iter().enumerate() {
         let name = format!("{:05}", first + k);
         let src = &p.transitions.iter().find(|(n, _)| n == key).unwrap().1;
         let scan = scanned(src)?;
-        let (video_format, frame_rate) = codes(fps, p, &None)?;
+        let (video_format, frame_rate) = transition_codes(key, p, fps)?;
         // (a clip between a menu and what its button starts: of the menu's range)
         let stream = menu_stream(&p.transition_menus(key)[0].dynamic_range, p);
         let audio = vec![Track { coding: CODING_AC3, channels: 2, lang: "und".into(), rate: None }];
@@ -1244,7 +1294,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
     }
     // the angles' clips, after all the others: each its own clip with the
     // title's streams, over the same span of picture times as angle 1
-    let mut k = first + names.len();
+    let mut k = first + transition_names.len();
     for (t, &(first_pts, end_pts)) in p.titles.iter().zip(&spans) {
         for (i, src) in t.angles.iter().enumerate() {
             let name = format!("{k:05}");
@@ -1276,7 +1326,7 @@ pub fn write_program(p: &Program, out_dir: &str, move_clips: bool) -> Result<Wri
         let name = format!("{k:05}");
         k += 1;
         let scan = scanned(src)?;
-        let (video_format, frame_rate) = codes(t.fps, p, &t.video)?;
+        let (video_format, frame_rate) = title_codes(t, p)?;
         let stream = title_stream(t, p);
         write_both(out_dir, &clpi_path(&name), &clpi(&scan, video_format, frame_rate, &key.2, &[], false, &stream)?)?;
         let types = audio_stream_types(t, Some(src), Some(tail_audio(t)))?;

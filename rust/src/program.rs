@@ -109,7 +109,8 @@ pub struct Title {
     /// has no `clip` (""), angles or pop-up menu. `chapters` count from its
     /// start over all of them. `audio` and `subtitles` say which track is the
     /// default or forced, one for each that the pieces list; fps, video,
-    /// ts_rate, dynamic_range, color_space and tail_audio are its tail's.
+    /// ts_rate, dynamic_range, color_space and tail_audio are its tail's
+    /// (nav::ready_picture: the ones to give when nobody says them).
     pub ready: Vec<ReadyPiece>,
 }
 

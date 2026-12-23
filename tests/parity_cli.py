@@ -127,7 +127,8 @@ def _ready(r):
 
 def _program(spec):
     titles = [program.Title(
-        t["id"], t.get("clip") if t.get("ready") else t["clip"], _fps(t.get("fps", [24000, 1001])), list(t.get("chapters", [0.0])),
+        t["id"], t.get("clip") if t.get("ready") else t["clip"], _fps(t.get("fps")),
+        list(t.get("chapters", [0.0])),
         _audio(t.get("audio", [])),
         [program.Subtitle(s.get("lang", "und"), bool(s.get("default", False)), bool(s.get("forced", False)))
          for s in t.get("subtitles", [])],
@@ -135,7 +136,7 @@ def _program(spec):
         [_button(b) for b in t.get("popup_buttons", [])], bool(t.get("hold", False)),
         list(t.get("angles", [])), t.get("tail"),
         None if t.get("tail_audio") is None else _audio(t["tail_audio"]), t.get("video"), t.get("ts_rate"),
-        t.get("dynamic_range", "sdr"), t.get("color_space"), [_ready(r) for r in t.get("ready", [])])
+        t.get("dynamic_range"), t.get("color_space"), [_ready(r) for r in t.get("ready", [])])
         for t in spec["titles"]]
     playlists = [program.Playlist(p["id"], [program.PlaylistItem(i["title"], i.get("first", 1), i.get("last"))
                                             for i in p["items"]], p.get("order", "sequential"), p.get("end"))

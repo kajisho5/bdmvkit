@@ -92,7 +92,7 @@ class ReadyPiece:
 class Title:
     id: str
     clip: str                    # an encoded .m2ts
-    fps: tuple = (24000, 1001)
+    fps: tuple = None            # its pictures' rate (None: 24000/1001)
     chapters: list = dataclasses.field(default_factory=lambda: [0.0])   # starts, seconds
     audio: list = dataclasses.field(default_factory=list)              # Audio
     subtitles: list = dataclasses.field(default_factory=list)          # Subtitle
@@ -118,7 +118,7 @@ class Title:
     # (TITLE_VIDEO: "1080p", 1080 lines progressive at 23.976, 50 or 59.94,
     # for a player of AVCHD Progressive; "1080" or "720" too)
     ts_rate: int = None          # its clips' transport rate, bytes/s (None: formats.ts_rate)
-    dynamic_range: str = "sdr"   # "sdr" or "hdr10": on a disc of 2160 lines
+    dynamic_range: str = None    # "sdr" (None too) or "hdr10": on a disc of 2160 lines
     color_space: str = None      # "bt709" or "bt2020" there (None: HDR10 bt2020, SDR bt709)
     # (The picture, rate and range are those of all its clips: its angles'
     # and its tail's too)
@@ -127,7 +127,8 @@ class Title:
     # other, and has no `clip`, angles or pop-up menu. `chapters` count from
     # its start over all of them. `audio` and `subtitles` say which track is
     # the default or forced, one for each that the pieces list; fps, video,
-    # ts_rate, dynamic_range, color_space and tail_audio are its tail's)
+    # ts_rate, dynamic_range, color_space and tail_audio are its tail's, whose
+    # rate, picture and range are those of the last piece when it says none)
 
 
 @dataclasses.dataclass
@@ -145,7 +146,9 @@ class Menu:
     id: str
     clip: str                    # its picture and its buttons (IG stream), encoded
     buttons: list                # Button, in the order of the IG stream's buttons
-    fps: tuple = None            # (None: the Program's)
+    fps: tuple = None            # (None: the Program's; one is needed where
+    # the first title's rate, the last resort, is none of the disc's `video`,
+    # as after a "1080p" title at 59.94 on a "1080" disc)
     default: str = None          # button selected first (None: the first)
     still: bool = True           # its last picture held; else it plays again
     still_time: int = None       # a still menu that waits this long (whole seconds)
@@ -378,17 +381,20 @@ class Program:
                                 f"1 to {top}")
         for kind, things in (("title", self.titles), ("menu", self.menus)):
             for x in things:
-                if x.dynamic_range not in DYNAMIC_RANGES:
+                dynamic_range = x.dynamic_range
+                if dynamic_range is None and kind == "title":
+                    dynamic_range = "sdr"
+                if dynamic_range not in DYNAMIC_RANGES:
                     raise BdmvError(f"{kind} {x.id!r}: dynamic range {x.dynamic_range!r} is not "
                                     "\"sdr\" or \"hdr10\"")
                 space = getattr(x, "color_space", None)
                 if space is not None and space not in COLOR_SPACES:
                     raise BdmvError(f"{kind} {x.id!r}: colour space {space!r} is not \"bt709\" or "
                                     "\"bt2020\"")
-                if not uhd and (x.dynamic_range != "sdr" or space == "bt2020"):
+                if not uhd and (dynamic_range != "sdr" or space == "bt2020"):
                     raise BdmvError(f"{kind} {x.id!r}: HDR10 and BT.2020 are for a disc of 2160 lines "
                                     f"(video \"2160\"), not \"{self.video}\"")
-                if x.dynamic_range == "hdr10" and space == "bt709":
+                if dynamic_range == "hdr10" and space == "bt709":
                     raise BdmvError(f"{kind} {x.id!r}: HDR10 is in BT.2020, not BT.709")
         for name in sorted({b.transition for m in self.menus for b in m.buttons if b.transition}):
             if len({m.dynamic_range for m in self.transition_menus(name)}) > 1:

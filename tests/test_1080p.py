@@ -11,7 +11,7 @@ from pathlib import Path
 
 from bdmvkit import BdmvError, nav
 from bdmvkit.formats import CODING_AC3, PMT_PID
-from bdmvkit.program import Audio, Program, Title
+from bdmvkit.program import Audio, Button, Menu, Program, Title
 
 from .test_disc import ENCODE_OK
 from .test_rust_parity import clip, more
@@ -77,6 +77,29 @@ class Layout(unittest.TestCase):
                 nav.write_program(Program([Title("1", self.clip, **title)], video=video),
                                   os.path.join(self.tmp, "none"), move=False)
             self.assertIn(words, str(e.exception))
+
+
+    def test_a_menu_that_takes_its_rate_from_such_a_title(self):
+        # "1080" has no 59.94: the error names the menu and what to set, and comes before a clip is moved
+        title = Title("1", self.clip, fps=(60000, 1001), video="1080p")
+        menu = Menu("m", self.clip, [Button("a", "title:1")])
+        link = Menu("m", self.clip, [Button("a", "title:1", transition="t")], fps=(25, 1))
+        none, out = "60000/1001 fps has no Blu-ray 1080 format", os.path.join(self.tmp, "menus")
+        for words, kw in (
+                (f"menu 'm': {none} (the first title's rate, as neither the menu nor the Program gives one: set Menu.fps "
+                 "or Program.fps)", dict(menus=[menu])),
+                (f"transition 't': {none} (the first title's rate, as the Program gives none: set Program.fps)",
+                 dict(menus=[link], transitions={"t": self.clip})),
+                (f"menu 'm': {none}", dict(menus=[menu], fps=(60000, 1001)))):
+            with self.subTest(words), self.assertRaises(BdmvError) as e:
+                nav.write_program(Program([title], **kw), out)
+            self.assertEqual(e.exception.message, words)
+            self.assertFalse(os.path.exists(out))
+            self.assertTrue(os.path.exists(self.clip))
+        for kw in (dict(menus=[menu], fps=(30000, 1001)), dict(menus=[link], transitions={"t": self.clip},
+                                                                 fps=(24000, 1001))):
+            nav.write_program(Program([title], **kw), out, move=False)
+            shutil.rmtree(out)
 
 
 @unittest.skipUnless(ENCODE_OK and LIBBLURAY, "needs ffmpeg with libx264, and libbluray")

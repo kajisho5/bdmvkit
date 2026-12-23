@@ -378,18 +378,48 @@ def tailed(program):
     return [t.id for t in p.titles if t.id in out and not t.hold]
 
 
-def _codes(fps, program, video=None):
-    """The codes of pictures at `fps`, of a title's own kind `video` or the
-    program's."""
-    video = video or program.video
+def _codes(fps, video, whose, why=""):
+    """The codes of pictures at `fps` of the kind `video`; `whose` they are
+    and `why` they have that rate, for the error when there are none."""
     codes = video_codes(fps, video)
     if codes is None:
-        raise BdmvError(f"{fps[0]}/{fps[1]} fps has no Blu-ray {video} format")
+        raise BdmvError(f"{whose}: {fps[0]}/{fps[1]} fps has no Blu-ray {video} format{why}")
     return codes
 
 
+def _title_codes(title, program):
+    """The codes of a title's clips; of a title of ready clips, those of its
+    tail: the last of these clips' own, unless the title says another rate or
+    kind of picture."""
+    rate = _ready_rate(title.ready[-1]) if title.ready else None
+    fps = title.fps or rate or (24000, 1001)
+    if fps == rate and not title.video:
+        return divmod(_ready_video(title.ready[-1])[1], 16)
+    return _codes(fps, title.video or program.video, f"title {title.id!r}")
+
+
+def _menu_codes(menu, program, fps):
+    """The codes of a menu's clip; `fps`: the rate of the menus that say none."""
+    why = "" if menu.fps or program.fps else (
+        " (the first title's rate, as neither the menu nor the Program gives one: set Menu.fps or Program.fps)")
+    return _codes(menu.fps or fps, program.video, f"menu {menu.id!r}", why)
+
+
+def _transition_codes(name, program, fps):
+    """... of the clip of the transition `name`."""
+    why = "" if program.fps else " (the first title's rate, as the Program gives none: set Program.fps)"
+    return _codes(fps, program.video, f"transition {name!r}", why)
+
+
 def _title_stream(title, program):
-    return video_stream(program.video, title.dynamic_range, title.color_space)
+    """What a title's clips say of their colours; of a title of ready clips,
+    its tail: as the last of these clips, unless the title says."""
+    dynamic_range, space = title.dynamic_range, title.color_space
+    if title.ready and program.video == "2160" and dynamic_range is None and space is None:
+        # (HDR10 is the one bdmvkit writes: its picture is in what other kinds add to)
+        code = _ready_video(title.ready[-1])[2]
+        dynamic_range, space = "hdr10" if code >> 4 else "sdr", "bt2020" if code & 15 == 2 else None
+    return video_stream(program.video, dynamic_range or "sdr", space)
 
 
 def _file(path):
@@ -447,16 +477,27 @@ def _plan(p, tails):
     return out
 
 
-def write_program(program, out_dir, move=True):
+def write_program(program, out_dir, move=None):
     """Write `program` as the BDMV folder in `out_dir`: the clips go into
-    BDMV/STREAM (moved, or copied when `move` is false). `out_dir` is another
-    folder than that of a disc the clips are on: a clip that would be written
-    over one still to be read is refused, before anything is written. Returns
-    {"titles", "playlists", "chapters"}."""
+    BDMV/STREAM. They are moved there, but for those used as they are
+    (Title.ready), which are copied, as they may be another disc's own; with
+    `move` true these are moved too, with false every clip is copied.
+    `out_dir` is another folder than that of a disc the clips are on: a clip
+    that would be written over one still to be read is refused, before
+    anything is written. Returns {"titles", "playlists", "chapters"}."""
     program.check()
     p = program
     infos = {t.id: _ready_infos(t, p.video) for t in p.titles if t.ready}
-    fps = p.fps or _ready_rate(p.titles[0]) or p.titles[0].fps
+    head = p.titles[0]
+    fps = p.fps or (_ready_rate(head.ready[0]) if head.ready else None) or head.fps or (24000, 1001)
+    # (every rate, before a clip is moved)
+    for t in p.titles:
+        if t.tail or not t.ready:
+            _title_codes(t, p)
+    for m in p.menus:
+        _menu_codes(m, p, fps)
+    for key in sorted({key[0] for key in p.link_transitions}):
+        _transition_codes(key, p, fps)
     # a clip used more than once is copied for all but its last use (moved
     # then, with `move`), and not moved at all when one use is in place
     tails = {}                    # (clip, its streams): the first title with it
@@ -476,6 +517,7 @@ def write_program(program, out_dir, move=True):
     uses = {}
     for src, _, _ in plan:
         uses[_file(src)] = uses.get(_file(src), 0) + 1
+    kept = {_file(r.clip) for t in p.titles for r in t.ready} if move is None else set()
     in_place = {_file(os.path.join(out_dir, "BDMV", "STREAM", f"{k:05d}.m2ts")) for _, k, _ in plan}
 
     def clip(src, name, ts_rate=disc_ts_rate, fill=True):
@@ -483,7 +525,7 @@ def write_program(program, out_dir, move=True):
         full = _file(src)
         uses[full] -= 1
         if full != _file(dest):
-            if move and not uses[full] and full not in in_place:
+            if (move or move is None) and not uses[full] and full not in in_place and full not in kept:
                 shutil.move(src, dest)
             else:
                 shutil.copyfile(src, dest)
@@ -520,7 +562,7 @@ def write_program(program, out_dir, move=True):
             continue
         scan = scanned(t.clip)
         spans[t.id] = (scan.first_pts, scan.end_pts)
-        video_format, frame_rate = _codes(t.fps, p, t.video)
+        video_format, frame_rate = _title_codes(t, p)
         video, ts_rate = _title_stream(t, p), t.ts_rate or disc_ts_rate
         audio = [(a.coding, a.channels, a.lang, a.rate) for a in t.audio]
         pg = [s.lang for s in t.subtitles]
@@ -551,7 +593,7 @@ def write_program(program, out_dir, move=True):
     for k, m in enumerate(p.menus, len(p.titles) + 1):
         name = f"{k:05d}"
         scan = scanned(m.clip)
-        video_format, frame_rate = _codes(m.fps or fps, p)
+        video_format, frame_rate = _menu_codes(m, p, fps)
         video = video_stream(p.video, m.dynamic_range)
         audio = [(CODING_AC3, 2, "und")] if m.music else []
         marks = [scan.first_pts // 2]
@@ -572,7 +614,7 @@ def write_program(program, out_dir, move=True):
     for k, key in enumerate(sorted({key[0] for key in p.link_transitions}), first):
         name = f"{k:05d}"
         scan = scanned(p.transitions[key])
-        video_format, frame_rate = _codes(fps, p)
+        video_format, frame_rate = _transition_codes(key, p, fps)
         # (a clip between a menu and what its button starts: of the menu's range)
         video = video_stream(p.video, p.transition_menus(key)[0].dynamic_range)
         audio = [(CODING_AC3, 2, "und")]
@@ -615,7 +657,7 @@ def write_program(program, out_dir, move=True):
         k += 1
         scan = scanned(t.tail)
         spans[key] = (scan.first_pts, scan.end_pts)
-        video_format, frame_rate = _codes(t.fps, p, t.video)
+        video_format, frame_rate = _title_codes(t, p)
         ts_rate = t.ts_rate or disc_ts_rate
         _write(out_dir, os.path.join("CLIPINF", f"{name}.clpi"),
                clpi(scan, video_format, frame_rate, list(key[2]), video=_title_stream(t, p),
@@ -671,7 +713,7 @@ def _first_range(played):
     """The dynamic range code of the title or menu the disc starts with."""
     if getattr(played, "ready", None):
         return _ready_video(played.ready[0])[2] >> 4
-    return formats.DYNAMIC_RANGES[played.dynamic_range]
+    return formats.DYNAMIC_RANGES[played.dynamic_range or "sdr"]
 
 
 def _ready_key(piece):
@@ -683,9 +725,9 @@ def _ready_video(piece):
     return next(s.attributes for s in piece.streams if s.kind == "video")
 
 
-def _ready_rate(title):
-    """The rate of a title's ready clips, or None."""
-    return formats.RATES.get(_ready_video(title.ready[0])[1] & 15) if title.ready else None
+def _ready_rate(piece):
+    """The rate of a ready clip, or None."""
+    return formats.RATES.get(_ready_video(piece)[1] & 15)
 
 
 def check_ready(piece, video="1080"):
@@ -781,7 +823,7 @@ def _tail_audio(title):
 
 def _tail_key(title, program):
     """What makes two titles' tails the same clip on the disc."""
-    return (os.path.abspath(title.tail), _codes(title.fps, program, title.video),
+    return (os.path.abspath(title.tail), _title_codes(title, program),
             tuple((a.coding, a.channels, a.lang, a.rate) for a in _tail_audio(title)),
             _title_stream(title, program), title.ts_rate or formats.ts_rate(program.video))
 

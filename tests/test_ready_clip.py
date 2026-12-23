@@ -15,6 +15,7 @@ from bdmvkit import BdmvError
 from bdmvkit.clip import read_clpi
 from bdmvkit.cut import cut_clip
 from bdmvkit.encode import encode_clip, encode_menu
+from bdmvkit.formats import VideoStream
 from bdmvkit.igs import Button as DrawnButton, ig_stream
 from bdmvkit.m2ts import fill_last_unit, scan_m2ts
 from bdmvkit.nav import Navigation, check_ready, write_program
@@ -23,7 +24,7 @@ from bdmvkit.program import (Audio, Button, Menu, Playlist, PlaylistItem, Progra
 from tests.test_angles import play_items, source
 from tests.test_cut_clip import SOUND, clip, information, mpeg2
 from tests.test_disc import ENCODE_OK, LIBBLURAY, bluray_sim, subtitle_sup
-from tests.test_rust_parity import clip as plain_clip
+from tests.test_rust_parity import clip as plain_clip, pmt_packets, pmt_section
 from tests.test_tail import Files, marks, video
 
 AC3, LPCM = 0x81, 0x80
@@ -210,10 +211,54 @@ class TestReady(Ready):
         table = stream_table(self.disc("PLAYLIST", "00001.mpls"), 1)
         self.assertEqual(table[0], (0x1011, bytes.fromhex("1b61000000")))      # its own rate, not the clip's
 
+    def test_the_tail_is_like_the_last_clip(self):
+        # 1080i 29.97 after one of 1080i 29.97, when the title says neither
+        tail = self.make("tail.m2ts", plain_clip(gops=1))
+        v, a, b, pg = self.info.streams
+        fast = self.piece(streams=[StreamEntry(v.pid, b"\x1b\x67\0\0\0"), a, b, pg])
+        for pieces, kw, codes in (
+                ([self.piece()], {}, 0x44), ([self.piece()], {"fps": (30000, 1001)}, 0x44),
+                ([self.piece()], {"fps": (25, 1)}, 0x43), ([self.piece()], {"video": "1080p"}, 0x67),
+                ([self.piece()], {"video": "720"}, 0x57), ([self.piece(), fast], {}, 0x67), ([fast, self.piece()], {}, 0x44),
+                ([fast], {"fps": (60000, 1001)}, 0x67), ([fast], {"fps": (24000, 1001)}, 0x61)):
+            with self.subTest(pieces=len(pieces), **kw):
+                self.write(self.title(*pieces, tail=tail, tail_audio=[Audio(AC3), Audio(LPCM)], **kw))
+                video, = [s for s in read_clpi(self.disc("CLIPINF", "00002.clpi")).streams if s.kind == "video"]
+                self.assertEqual(video.attributes[:2], bytes([0x1B, codes]))
+                table = stream_table(self.disc("PLAYLIST", "00001.mpls"), len(pieces))
+                self.assertEqual(table[0], (0x1011, bytes([0x1B, codes, 0, 0, 0])))
+
+    def test_the_tail_of_2160_lines(self):
+        data = plain_clip(gops=1, pmt=pmt_packets(pmt_section([(0x24, 0x1011, b"")])))
+        tail, long = self.make("tail.m2ts", data), self.make("long.m2ts", data)
+        fill_last_unit(long)
+        for (had, space), kw, want in (((1, 2), {}, 0x12), ((0, 1), {}, 0x01), ((0, 2), {}, 0x02), ((4, 2), {}, 0x12),
+                                       ((1, 2), {"dynamic_range": "sdr"}, 0x01), ((0, 1), {"dynamic_range": "hdr10"}, 0x12),
+                                       ((1, 2), {"color_space": "bt2020"}, 0x02)):
+            info = information(long, audio=(), pg=(), video=VideoStream(0x24, had, space), codes=(8, 7)).replace(b"HDMV0200", b"HDMV0300")
+            have = read_clpi(info)
+            piece = ReadyPiece(long, info, have.streams, have.start, have.end)
+            with self.subTest(had=had, space=space, **kw):
+                self.write(self.title(piece, audio=0, subtitles=0, tail=tail, **kw), video="2160")
+                self.assertEqual(read_clpi(self.disc("CLIPINF", "00002.clpi")).streams[0].attributes[:3],
+                                 bytes([0x24, 0x87, want]))
+
+    def test_a_clip_of_another_disc_stays_there(self):
+        # what is not told to move the clips moves those encoded for the disc alone
+        data = self.read("c.m2ts")
+        plain, both = self.make("plain.m2ts", data), self.make("both.m2ts", data)
+        tail = self.make("tail.m2ts", plain_clip(gops=1))
+        titles = [self.title(self.piece(), self.piece(clip=both), tail=tail, tail_audio=[Audio(AC3), Audio(LPCM)]),
+                  Title("2", plain), Title("3", both)]
+        write_program(Program(titles), self.path("out"))
+        there = [os.path.exists(self.path(n)) for n in ("c.m2ts", "both.m2ts", "plain.m2ts", "tail.m2ts")]
+        self.assertEqual((there, self.read("c.m2ts") == data), ([True, True, False, False], True))
+        self.assertEqual(self.disc("STREAM", "00001.m2ts"), data)
+
     def test_moved_in(self):
         data = self.read("c.m2ts")
         write_program(Program([self.title(self.piece(self.info.start, self.keys[2][0] // 2),
-                                          self.piece(self.keys[4][0] // 2))]), self.path("out"))
+                                          self.piece(self.keys[4][0] // 2))]), self.path("out"), move=True)
         self.assertFalse(os.path.exists(self.clip))
         self.assertEqual(self.disc("STREAM", "00001.m2ts"), data)
 

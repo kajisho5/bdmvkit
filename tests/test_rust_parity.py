@@ -622,9 +622,9 @@ def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
     disc_clips = {at[0]: clips["a.m2ts"], at[1]: clips["b.m2ts"]}
     for name, spec in (
             ("two titles", {"titles": [T("1", at[1]), T("2", at[0])]}),
-            ("a title and an angle", {"titles": [T("1", at[1], angles=[f"x/../{at[0]}"])]}),
+            ("a title and an angle", {"titles": [T("1", at[1], angles=[f"./{at[0]}"])]}),
             ("a tail", {"titles": [T("1", at[1], tail=at[0])]}),
-            ("a menu", {"titles": [T("1", at[1])], "menus": [{**menu, "clip": at[0]}]}),
+            ("a menu", {"titles": [T("1", at[1])], "menus": [{**menu, "clip": at[0], "buttons": [B("p", "title:1")]}]}),
             ("no clip there", {"titles": [T("1", at[1]), T("2", at[3]), T("3", at[2])]}),
             ("read before", {"titles": [T("1", at[1]), T("2", at[1])]}),
             ("another number", {"titles": [T("1", at[0]), T("2", at[0]), T("3", at[1])]})):
@@ -1288,6 +1288,26 @@ def ready_cases(fx):
     for name, pieces in (("one piece", [R(start, k[4] + 9)]), ("a part after another", [R(start, k[2]), R(k[2], k[5])]),
                          ("a part without a key frame", [R(start, k[2]), R(k[2] + 5, k[3] - 5)]), ("all of it", [R()])):
         yield f"ready, chapters past the end, {name}", disc([ready(*pieces, chapters=[0, 0.5, 600, 1e6])])
+    # its tail: as the last clip, or as the title says
+    dark = {"tail": "b.m2ts", "tail_audio": [{"coding": AC3}, {"coding": LPCM}], "end": None}
+    for name, more in (("as the clip", {}), ("at another rate", {"fps": [24000, 1001]}), ("at the clip's", {"fps": [30000, 1001]}),
+                       ("of 720 lines", {"video": "720"}), ("of 1080 progressive lines", {"video": "1080p"}),
+                       ("at a rate of none", {"fps": [60, 1]})):
+        yield f"ready, a tail {name}", disc([ready(R(), **dark, **more), ready(R(), tid="2", **dark)])
+    yield "ready, a rate that is none", disc([ready(R(streams=[[0x1011, "1b45000000"], *streams[1:]]), **dark)],
+                                             menus=[{"id": "m", "clip": "b.m2ts", "buttons": []}])
+    fast = R(streams=[[0x1011, "1b67000000"], *streams[1:]])
+    yield "ready, a tail at 59.94 of 1080 lines", disc([ready(R(), fast, **dark)])
+    main = {"id": "m", "clip": "b.m2ts", "buttons": [{"id": "a", "action": "title:1", "transition": "t"}]}
+    for name, menu, more in (("none", main, {}), ("the Program's", main, {"fps": [30000, 1001]}),
+                             ("its own", {**main, "fps": [25, 1]}, {}), ("its own, but none for the transition", {
+                                 **main, "fps": [25, 1]}, {"transitions": {"t": "b.m2ts"}}),
+                             ("one that is none", {**main, "fps": [60000, 1001]}, {}),
+                             ("a Program's that is none", main, {"fps": [50, 1]})):
+        for first, title in (("a ready clip", ready(fast)), ("a title", {"id": "1", "clip": "b.m2ts", "video": "1080p",
+                                                                         "fps": [60000, 1001]})):
+            menus = [menu] if "transitions" in more else [{**menu, "buttons": [{"id": "a", "action": "title:1"}]}]
+            yield f"program, a menu after {first} at 59.94, a rate: {name}", disc([title], "--move", menus=menus, **more)
     yield "ready, 2160 lines", disc([ready(R(clpi="u.clpi", streams=[[0x1011, "2487120000"], *streams[1:]]))],
                                     video="2160", more_files={"u.clpi": fx / "uhd.clpi"})
     for name, t, spec in (
@@ -1310,6 +1330,19 @@ def ready_cases(fx):
             ("no clip information", ready(R(clpi="b.m2ts")), {}), ("another clip", ready(R(clip="b.m2ts")), {}),
             ("a chapter that is not there", ready(R(), chapters=[0], end="chapter:1:2"), {})):
         yield f"ready, {name}", disc([t], **spec)
+    hevc = clip(gops=1, pmt=pmt_packets(pmt_section([(0x24, 0x1011, b"")])))
+    (fx / "h.m2ts").write_bytes(hevc)
+    fill_last_unit(str(fx / "h.m2ts"))
+    for colours in ("12", "01", "02", "42", "21"):
+        made = information(str(fx / "h.m2ts"), audio=(), pg=(), codes=(8, 7),
+                           video=VideoStream(0x24, int(colours[0]), int(colours[1]))).replace(b"HDMV0200", b"HDMV0300")
+        have = read_clpi(made)
+        title = {"id": "1", "ready": [{"clip": "h.m2ts", "clpi": "h.clpi", "first": have.start, "end": have.end,
+                                       "streams": [[0x1011, f"2487{colours}0000"]]}], "tail": "t.m2ts"}
+        for more in ({}, {"dynamic_range": "sdr"}, {"dynamic_range": "hdr10"}, {"color_space": "bt2020"},
+                     {"color_space": "bt709"}, {"fps": [24, 1]}, {"video": "2160"}):
+            yield f"ready, 2160 lines, colours {colours} and a tail {more}", disc(
+                [{**title, **more}], video="2160", more_files={"h.m2ts": fx / "h.m2ts", "h.clpi": made, "t.m2ts": hevc})
     yield "ready, 2160 lines on a disc of 1080", disc([ready(R(clpi="u.clpi"))], more_files={"u.clpi": fx / "uhd.clpi"})
     short = data[:-192]
     counted = info[:56] + (len(short) // 192).to_bytes(4, "big") + info[60:]

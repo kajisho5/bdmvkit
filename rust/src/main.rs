@@ -663,8 +663,12 @@ fn read_program(spec: &Json) -> Result<Program> {
         let id = string(req(t, "id")?, "id")?;
         let ready = list(t, "ready")?;
         let clip = if ready.is_empty() { string(req(t, "clip")?, "clip")? } else { opt_str(t, "clip")?.unwrap_or_default() };
+        let ready = ready.iter().map(ready_piece).collect::<Result<Vec<_>>>()?;
+        // (what a title of ready clips does not say is the last clip's own)
+        let uhd = matches!(spec.get("video"), Some(Json::Str(v)) if v == "2160");
+        let own = ready.last().map(|last| nav::ready_picture(last, if uhd { "2160" } else { "1080" }));
         let fps = match t.get("fps") {
-            None => (Num::Int(24000), Num::Int(1001)),
+            None => own.and_then(|o| o.0).unwrap_or((Num::Int(24000), Num::Int(1001))),
             v => match fps(v)? {
                 Some(f) => f,
                 None => return type_error("a title's fps"),
@@ -676,6 +680,7 @@ fn read_program(spec: &Json) -> Result<Program> {
             Some(_) => return type_error("chapters"),
         };
         let audio = audio_tracks(t, "audio")?;
+        let color_space = opt_str(t, "color_space")?;
         let mut subtitles = Vec::new();
         for s in list(t, "subtitles")? {
             subtitles.push(Subtitle {
@@ -699,9 +704,16 @@ fn read_program(spec: &Json) -> Result<Program> {
             },
             video: opt_str(t, "video")?,
             ts_rate: opt_int(t, "ts_rate")?,
-            dynamic_range: match t.get("dynamic_range") { Some(v) => string(v, "dynamic_range")?, None => "sdr".into() },
-            color_space: opt_str(t, "color_space")?,
-            ready: ready.iter().map(ready_piece).collect::<Result<_>>()?,
+            dynamic_range: match (t.get("dynamic_range"), &color_space) {
+                (Some(v), _) => string(v, "dynamic_range")?,
+                (None, None) => own.map_or("sdr", |o| o.1).into(),
+                (None, _) => "sdr".into(),
+            },
+            color_space: match (t.get("dynamic_range"), color_space) {
+                (None, None) => own.and_then(|o| o.2).map(String::from),
+                (_, space) => space,
+            },
+            ready,
         });
     }
     let mut playlists = Vec::new();
