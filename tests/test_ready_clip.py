@@ -189,6 +189,18 @@ class TestReady(Ready):
             got = marks(self.disc("PLAYLIST", "00001.mpls"))
             self.assertEqual(got, [(0, start)] + ([(0, mark // 2)] if mark else []), want)
 
+    def test_a_chapter_past_the_end(self):
+        # on the last key frame played, where an ordinary title has it
+        k, start = [p // 2 for p, _, _ in self.keys], self.info.start
+        self.write(Title("1", self.clip, fps=(30000, 1001), chapters=[0, 600], audio=[Audio(AC3), Audio(LPCM)]))
+        self.assertEqual(marks(self.disc("PLAYLIST", "00001.mpls"))[-1], (0, k[-1]))
+        for pieces, last in (([self.piece()], (0, k[-1])), ([self.piece(end=k[4] + 9)], (0, k[4])),
+                             ([self.piece(end=k[4])], (0, k[3])),
+                             ([self.piece(end=k[2]), self.piece(k[2], k[5])], (1, k[4])),
+                             ([self.piece(end=k[2]), self.piece(k[2] + 5, k[3] - 5)], (1, k[2] + 5))):
+            self.write(self.title(*pieces, chapters=[0, 600, 700]))
+            self.assertEqual(marks(self.disc("PLAYLIST", "00001.mpls")), [(0, start), last])
+
     def test_the_tail_after_it(self):
         tail = self.make("tail.m2ts", plain_clip(gops=1))
         self.write(self.title(self.piece(streams=self.info.streams[:3]), subtitles=0, tail=tail,

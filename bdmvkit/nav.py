@@ -737,7 +737,8 @@ def _ready_infos(title, video):
 def _ready_marks(title, infos):
     """The chapters of a title of ready clips: (which clip each is in, its
     time there in 45 kHz), each on the key frame nearest to it or where a clip
-    starts to play, the first at the start of the title."""
+    starts to play, the first at the start of the title; one past the end on
+    the last key frame played, as in any title (chapter_marks)."""
     places, marks = [0], [title.ready[0].first]
     for t in sorted(c for c in title.chapters if c > 0):
         # `want`: 90 kHz, on the time line of the clip it falls in
@@ -746,7 +747,7 @@ def _ready_marks(title, infos):
             want -= 2 * (title.ready[k].end - title.ready[k].first)
             k += 1
         piece, info = title.ready[k], infos[k]
-        want += 2 * piece.first
+        want = min(want + 2 * piece.first, 2 * piece.end)
         near = [(k, piece.first, 2 * piece.first)]
         # (an entry leaves out the low bits of its time: the nearest key frame
         # is one of the two entries before it or the one after)

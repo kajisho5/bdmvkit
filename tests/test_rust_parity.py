@@ -1285,6 +1285,9 @@ def ready_cases(fx):
     yield "ready, streams in another order and language", disc(
         [{**ready(R(streams=[[0x1101, fra], streams[0], streams[1]])), "subtitles": []}])
     yield "ready, chapters where a piece starts", disc([ready(R(start, k[2]), R(k[2]), chapters=[0, 1.05, 1.07, 1.06])])
+    for name, pieces in (("one piece", [R(start, k[4] + 9)]), ("a part after another", [R(start, k[2]), R(k[2], k[5])]),
+                         ("a part without a key frame", [R(start, k[2]), R(k[2] + 5, k[3] - 5)]), ("all of it", [R()])):
+        yield f"ready, chapters past the end, {name}", disc([ready(*pieces, chapters=[0, 0.5, 600, 1e6])])
     yield "ready, 2160 lines", disc([ready(R(clpi="u.clpi", streams=[[0x1011, "2487120000"], *streams[1:]]))],
                                     video="2160", more_files={"u.clpi": fx / "uhd.clpi"})
     for name, t, spec in (

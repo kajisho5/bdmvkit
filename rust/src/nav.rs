@@ -853,7 +853,8 @@ fn ready_infos(title: &Title, video: &str) -> Result<Vec<ClipInfo>> {
 
 /// nav._ready_marks: the chapters of a title of ready clips: (which clip each
 /// is in, its time there in 45 kHz), each on the key frame nearest to it or
-/// where a clip starts to play, the first at the start of the title.
+/// where a clip starts to play, the first at the start of the title; one past
+/// the end on the last key frame played, as in any title (chapter_marks).
 fn ready_marks(title: &Title, infos: &[ClipInfo]) -> Result<(Vec<usize>, Vec<i64>)> {
     let (mut places, mut marks) = (vec![0], vec![title.ready[0].first]);
     let mut later: Vec<Num> = title.chapters.iter().copied().filter(|c| c.f() > 0.0).collect();
@@ -866,7 +867,7 @@ fn ready_marks(title: &Title, infos: &[ClipInfo]) -> Result<(Vec<usize>, Vec<i64
             k += 1;
         }
         let (piece, info) = (&title.ready[k], &infos[k]);
-        want += 2 * piece.first;
+        want = (want + 2 * piece.first).min(2 * piece.end);
         let mut near = vec![(k, piece.first, 2 * piece.first)];
         // (an entry leaves out the low bits of its time: the nearest key frame
         // is one of the two entries before it or the one after)
