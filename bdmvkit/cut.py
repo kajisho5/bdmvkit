@@ -158,6 +158,9 @@ def cut_clip(clip, clpi, first, end, out, progress=None):
     info = read_clpi(clpi)
     check_size(clip, info)
     check_sequences(clip, info)
+    if not 0x10 <= info.pmt_pid < NULL_PID:
+        raise BdmvError(f"{clip}: its clip information has the program map table at PID {info.pmt_pid:#06x}, where "
+                        "none can be (0x0010 to 0x1ffe)")
     if not info.start <= first < end <= info.end:
         raise BdmvError(f"{clip}: the part from {first} to {end} (45 kHz) is not within the clip, which "
                         f"goes from {info.start} to {info.end}")

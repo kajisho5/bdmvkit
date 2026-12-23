@@ -186,6 +186,10 @@ pub fn cut_clip(clip: &str, clpi: &[u8], first: i64, end: i64, out: &str, progre
     let info = read_clpi(clpi)?;
     check_size(clip, &info)?;
     check_sequences(clip, &info)?;
+    if !(0x10..NULL_PID).contains(&info.pmt_pid) {
+        return bdmv(format!("{clip}: its clip information has the program map table at PID {:#06x}, where none can be \
+                             (0x0010 to 0x1ffe)", info.pmt_pid));
+    }
     if !(info.start <= first && first < end && end <= info.end) {
         return bdmv(format!("{clip}: the part from {first} to {end} (45 kHz) is not within the clip, which goes from {} \
                              to {}", info.start, info.end));

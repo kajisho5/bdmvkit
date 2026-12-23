@@ -265,6 +265,18 @@ class TestCut(Files):
             two[k:k + 4] = (struct.unpack_from(">I", two, k)[0] + 16).to_bytes(4, "big")
         self.refused("2 system time", clpi=bytes(two))
 
+    def test_a_map_table_where_none_can_be(self):
+        # (0 is the association table's: with it the part would get that table twice and no map)
+        at = int.from_bytes(self.clpi[12:16], "big") + 10
+        self.assertEqual(self.clpi[at:at + 2], b"\x01\0")
+        for where in (0, 0x0F, 0x1FFF):
+            clpi = self.clpi[:at] + where.to_bytes(2, "big") + self.clpi[at + 2:]
+            for first, end in ((self.keys[3][0] // 2, self.keys[4][0] // 2), (self.keys[0][0] // 2, self.keys[1][0] // 2)):
+                with self.subTest(pid=where, first=first), self.assertRaises(BdmvError) as e:
+                    self.cut(first, end, clpi=clpi)
+                self.assertIn(f"has the program map table at PID {where:#06x}, where none can be", e.exception.message)
+                self.assertFalse(os.path.exists(self.path("cut.m2ts")))
+
     def test_damaged_information(self):
         # cut at each length, and each byte changed: read or refused in words
         for k in range(len(self.clpi)):

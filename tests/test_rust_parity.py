@@ -1233,6 +1233,11 @@ def ready_cases(fx):
     yield "cutclip, over a file", cut(k[2], k[3], out="r.clpi")
     yield "cutclip, into no folder", cut(k[2], k[3], out="no/cut.m2ts")
     yield "cutclip, no clip information", cut(k[2], k[3], i=b"MPLS0200" + bytes(80))
+    table = parts[1] + 10
+    for pid in (0, 1, 0x0F, 0x10, 0x101, 0x1011, 0x1FFE, 0x1FFF, 0xFFFF):
+        for first, to in ((k[3], k[4]), (start, k[1])):
+            yield f"cutclip, the map table at PID {pid:#06x}, from {first}", cut(
+                first, to, i=info[:table] + pid.to_bytes(2, "big") + info[table + 2:])
     at = 192 * (spn[3] + 40)
     for i, byte, what in ((4, 0, "lost sync"), (7, 0xD0, "scrambled")):
         yield f"cutclip, {what}", cut(k[3], k[4], data[:at + i] + bytes([byte]) + data[at + i + 1:])
