@@ -3,7 +3,6 @@
 //! struct.pack checks them.
 
 use crate::errors::Result;
-use crate::formats::VERSION;
 use crate::py::{byte, u16_be, u32_be};
 
 pub type Cmd = [u8; 12];
@@ -101,11 +100,13 @@ pub fn set_streams(audio: Option<i64>, subtitle: Option<i64>) -> Result<Cmd> {
 }
 
 /// hdmv.index_bdmv: title_objects, the movie object of every title;
-/// interactive, the titles (1-based) that are menus.
+/// interactive, the titles (1-based) that are menus; dynamic_range,
+/// initial_dynamic_range_type; version, that of the disc's files.
+#[allow(clippy::too_many_arguments)]
 pub fn index_bdmv(title_objects: &[i64], first_play: i64, top_menu: i64, video_format: i64, frame_rate: i64,
-                  interactive: &[i64]) -> Result<Vec<u8>> {
+                  interactive: &[i64], dynamic_range: i64, version: &[u8]) -> Result<Vec<u8>> {
     let mut app = u32_be(34)?.to_vec();
-    app.extend_from_slice(&[0, byte(video_format << 4 | frame_rate)?]);
+    app.extend_from_slice(&[byte(dynamic_range)?, byte(video_format << 4 | frame_rate)?]);
     app.extend_from_slice(&[0; 32]);
     let hdmv = |obj: i64, playback_type: i64| -> Result<Vec<u8>> {
         let mut v = u16_be(playback_type << 14)?.to_vec();
@@ -124,7 +125,7 @@ pub fn index_bdmv(title_objects: &[i64], first_play: i64, top_menu: i64, video_f
     }
     let index_start = 40 + app.len() as i64;
     let mut out = b"INDX".to_vec();
-    out.extend_from_slice(VERSION);
+    out.extend_from_slice(version);
     out.extend_from_slice(&u32_be(index_start)?);
     out.extend_from_slice(&u32_be(0)?);
     out.extend_from_slice(&[0; 24]);
@@ -135,7 +136,7 @@ pub fn index_bdmv(title_objects: &[i64], first_play: i64, top_menu: i64, video_f
 }
 
 /// hdmv.movie_objects: objects, lists of 12-byte navigation commands.
-pub fn movie_objects(objects: &[Vec<Cmd>]) -> Result<Vec<u8>> {
+pub fn movie_objects(objects: &[Vec<Cmd>], version: &[u8]) -> Result<Vec<u8>> {
     let mut data = Vec::new();
     for cmds in objects {
         // resume_intention_flag set: a menu called during playback can resume it
@@ -149,7 +150,7 @@ pub fn movie_objects(objects: &[Vec<Cmd>]) -> Result<Vec<u8>> {
     body.extend_from_slice(&u16_be(objects.len() as i64)?);
     body.extend(data);
     let mut out = b"MOBJ".to_vec();
-    out.extend_from_slice(VERSION);
+    out.extend_from_slice(version);
     out.extend_from_slice(&u32_be(0)?);
     out.extend_from_slice(&[0; 28]);
     out.extend_from_slice(&u32_be(body.len() as i64)?);

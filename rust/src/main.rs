@@ -9,6 +9,9 @@
 //!   bdmvkit sup SPEC.json OUT
 //!   bdmvkit readsup FILE.sup
 //!   bdmvkit ig SPEC.json OUT
+//!   bdmvkit readclpi FILE.clpi
+//!   bdmvkit cutclip CLIP.m2ts FILE.clpi FIRST END OUT.m2ts
+//!   bdmvkit shiftsup FILE.sup BY OUT.sup
 //!
 //! A BdmvError or an OSError is printed as `bdmvkit: ...` (exit status 1);
 //! an exception Python would not catch, as a traceback's last line. The
@@ -17,6 +20,8 @@
 use std::io::Write;
 use std::process::ExitCode;
 
+use bdmvkit::clip::read_clpi;
+use bdmvkit::cut::cut_clip;
 use bdmvkit::disc::{self, Disc, DiscTitle, MenuArgs, MenuButton, TrackSpec};
 use bdmvkit::encode;
 use bdmvkit::errors::{open, os_error, uncaught, Error, Result};
@@ -27,7 +32,8 @@ use bdmvkit::m2ts;
 use bdmvkit::nav;
 use bdmvkit::pgs;
 use bdmvkit::plan;
-use bdmvkit::program::{Audio, Button, Menu, Playlist, PlaylistItem, Program, Subtitle, Title};
+use bdmvkit::playlist::StreamEntry;
+use bdmvkit::program::{Audio, Button, Menu, Playlist, PlaylistItem, Program, ReadyPiece, Subtitle, Title};
 use bdmvkit::py::{repr_str, Num};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -42,6 +48,9 @@ const USAGES: &[(&str, &str)] = &[
     ("sup", "sup [-h] spec out"),
     ("readsup", "readsup [-h] sup"),
     ("ig", "ig [-h] spec out"),
+    ("readclpi", "readclpi [-h] clpi"),
+    ("cutclip", "cutclip [-h] clip clpi first end out"),
+    ("shiftsup", "shiftsup [-h] sup by out"),
     ("encodeclip", "encodeclip [-h] spec"),
     ("disc", "disc [-h] [--move] [--fast] spec out"),
 ];
@@ -354,6 +363,9 @@ enum Parsed {
     Program { spec: String, out: String, move_clips: bool },
     Sup { spec: String, out: String },
     ReadSup { sup: String },
+    ReadClpi { clpi: String },
+    CutClip { clip: String, clpi: String, first: i64, end: i64, out: String },
+    ShiftSup { sup: String, by: i64, out: String },
     Ig { spec: String, out: String },
     EncodeClip { spec: String },
     Disc { spec: String, out: String, move_clips: bool, fast: bool },
@@ -427,8 +439,26 @@ fn parse_args(args: &[String]) -> std::result::Result<Parsed, String> {
                 Ok(Parsed::Pids { clip })
             }
         }
-        "readsup" | "encodeclip" => {
-            let what = if command == "readsup" { "sup" } else { "spec" };
+        "cutclip" | "shiftsup" => {
+            let names: &[&str] =
+                if command == "cutclip" { &["clip", "clpi", "first", "end", "out"] } else { &["sup", "by", "out"] };
+            if positional.len() < names.len() {
+                return Err(format!("the following arguments are required: {}", names[positional.len()..].join(", ")));
+            }
+            if positional.len() > names.len() {
+                return Err(format!("unrecognized arguments: {}", positional[names.len()..].join(" ")));
+            }
+            let int = |k: usize| py_int(&positional[k])
+                .ok_or_else(|| format!("argument {}: invalid int value: '{}'", names[k], positional[k]));
+            let text = |k: usize| positional[k].clone();
+            Ok(if command == "cutclip" {
+                Parsed::CutClip { clip: text(0), clpi: text(1), first: int(2)?, end: int(3)?, out: text(4) }
+            } else {
+                Parsed::ShiftSup { sup: text(0), by: int(1)?, out: text(2) }
+            })
+        }
+        "readsup" | "readclpi" | "encodeclip" => {
+            let what = match command { "readsup" => "sup", "readclpi" => "clpi", _ => "spec" };
             if positional.is_empty() {
                 return Err(format!("the following arguments are required: {what}"));
             }
@@ -436,7 +466,11 @@ fn parse_args(args: &[String]) -> std::result::Result<Parsed, String> {
                 return Err(format!("unrecognized arguments: {}", positional[1..].join(" ")));
             }
             let arg = positional.remove(0);
-            Ok(if command == "readsup" { Parsed::ReadSup { sup: arg } } else { Parsed::EncodeClip { spec: arg } })
+            Ok(match command {
+                "readsup" => Parsed::ReadSup { sup: arg },
+                "readclpi" => Parsed::ReadClpi { clpi: arg },
+                _ => Parsed::EncodeClip { spec: arg },
+            })
         }
         "program" | "sup" | "ig" | "disc" => {
             if positional.len() < 2 {
@@ -602,14 +636,39 @@ fn audio_tracks(t: &Json, key: &str) -> Result<Vec<Audio>> {
     Ok(audio)
 }
 
+fn ready_piece(r: &Json) -> Result<ReadyPiece> {
+    let mut streams = Vec::new();
+    for s in array(req(r, "streams")?, "streams")? {
+        match array(s, "streams")? {
+            [pid, attributes] => streams.push(StreamEntry {
+                pid: int(pid, "streams")?, attributes: bdmvkit::py::fromhex(&string(attributes, "streams")?)?,
+            }),
+            _ => return type_error("streams"),
+        }
+    }
+    Ok(ReadyPiece {
+        clip: string(req(r, "clip")?, "clip")?,
+        clpi: read_file(&string(req(r, "clpi")?, "clpi")?)?,
+        streams,
+        first: int(req(r, "first")?, "first")?,
+        end: int(req(r, "end")?, "end")?,
+        connection: opt_int(r, "connection")?.unwrap_or(1),
+    })
+}
+
 fn read_program(spec: &Json) -> Result<Program> {
     let mut titles = Vec::new();
     let Json::Arr(ts) = req(spec, "titles")? else { return type_error("titles") };
     for t in ts {
         let id = string(req(t, "id")?, "id")?;
-        let clip = string(req(t, "clip")?, "clip")?;
+        let ready = list(t, "ready")?;
+        let clip = if ready.is_empty() { string(req(t, "clip")?, "clip")? } else { opt_str(t, "clip")?.unwrap_or_default() };
+        let ready = ready.iter().map(ready_piece).collect::<Result<Vec<_>>>()?;
+        // (what a title of ready clips does not say is the last clip's own)
+        let uhd = matches!(spec.get("video"), Some(Json::Str(v)) if v == "2160");
+        let own = ready.last().map(|last| nav::ready_picture(last, if uhd { "2160" } else { "1080" }));
         let fps = match t.get("fps") {
-            None => (Num::Int(24000), Num::Int(1001)),
+            None => own.and_then(|o| o.0).unwrap_or((Num::Int(24000), Num::Int(1001))),
             v => match fps(v)? {
                 Some(f) => f,
                 None => return type_error("a title's fps"),
@@ -621,6 +680,7 @@ fn read_program(spec: &Json) -> Result<Program> {
             Some(_) => return type_error("chapters"),
         };
         let audio = audio_tracks(t, "audio")?;
+        let color_space = opt_str(t, "color_space")?;
         let mut subtitles = Vec::new();
         for s in list(t, "subtitles")? {
             subtitles.push(Subtitle {
@@ -642,6 +702,18 @@ fn read_program(spec: &Json) -> Result<Program> {
                 Some(v) if !matches!(v, Json::Null) => Some(audio_tracks(t, "tail_audio")?),
                 _ => None,
             },
+            video: opt_str(t, "video")?,
+            ts_rate: opt_int(t, "ts_rate")?,
+            dynamic_range: match (t.get("dynamic_range"), &color_space) {
+                (Some(v), _) => string(v, "dynamic_range")?,
+                (None, None) => own.map_or("sdr", |o| o.1).into(),
+                (None, _) => "sdr".into(),
+            },
+            color_space: match (t.get("dynamic_range"), color_space) {
+                (None, None) => own.and_then(|o| o.2).map(String::from),
+                (_, space) => space,
+            },
+            ready,
         });
     }
     let mut playlists = Vec::new();
@@ -679,6 +751,7 @@ fn read_program(spec: &Json) -> Result<Program> {
             end: opt_str(m, "end")?,
             music: flag(m, "music", false),
             prohibit: strings(m, "prohibit")?,
+            dynamic_range: match m.get("dynamic_range") { Some(v) => string(v, "dynamic_range")?, None => "sdr".into() },
         });
     }
     let mut transitions = Vec::new();
@@ -1101,6 +1174,43 @@ fn ig(spec_path: &str, out: &str) -> Result<String> {
     Ok(format!("buttons {} bytes {}", buttons.len(), data.len()))
 }
 
+fn hex(data: &[u8]) -> String {
+    data.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn readclpi(path: &str) -> Result<String> {
+    let c = read_clpi(&read_file(path)?)?;
+    let (a, s, p) = c.sequences;
+    let mut out = vec![
+        format!("version {} rate {} packets {}", String::from_utf8_lossy(&c.version), c.ts_rate, c.packets),
+        format!("sequences {a} {s} {p} pcr {:#06x} pmt {:#06x}", c.pcr_pid, c.pmt_pid),
+        format!("from {} to {}", c.start, c.end),
+        format!("{} {}", hex(&c.kind), hex(&c.ts_type)),
+        hex(&c.program),
+    ];
+    out.extend(c.streams.iter().map(|s| format!("{:#06x} {} {} {}", s.pid, s.kind().unwrap_or("-"), hex(s.lang()),
+                                                hex(&s.attributes))));
+    out.extend(c.entries.iter().map(|(pts, spn, code)| format!("{pts} {spn} {code}")));
+    Ok(out.join("\n"))
+}
+
+fn cutclip(clip: &str, clpi: &str, first: i64, end: i64, out: &str) -> Result<String> {
+    let mut seen = Vec::new();
+    let made = cut_clip(clip, &read_file(clpi)?, first, end, out, &mut |done, of| {
+        seen.push(format!("{done} of {of}"));
+        Ok(())
+    })?;
+    write_file(&format!("{out}.clpi"), &made.clpi)?;
+    seen.insert(0, format!("packets {} from {} to {}", made.packets, made.start, made.end));
+    Ok(seen.join("\n"))
+}
+
+fn shiftsup(path: &str, by: i64, out: &str) -> Result<String> {
+    let data = pgs::shift(&read_file(path)?, by)?;
+    write_file(out, &data)?;
+    Ok(format!("bytes {}", data.len()))
+}
+
 fn write_program(spec_path: &str, out_dir: &str, move_clips: bool) -> Result<String> {
     let spec = read_json(spec_path)?;
     let program = read_program(&spec)?;
@@ -1131,6 +1241,9 @@ fn main() -> ExitCode {
         Parsed::Program { spec, out, move_clips } => write_program(&spec, &out, move_clips),
         Parsed::Sup { spec, out } => sup(&spec, &out),
         Parsed::ReadSup { sup } => readsup(&sup),
+        Parsed::ReadClpi { clpi } => readclpi(&clpi),
+        Parsed::CutClip { clip, clpi, first, end, out } => cutclip(&clip, &clpi, first, end, &out),
+        Parsed::ShiftSup { sup, by, out } => shiftsup(&sup, by, &out),
         Parsed::Ig { spec, out } => ig(&spec, &out),
         Parsed::EncodeClip { spec } => encodeclip(&spec),
         Parsed::Disc { spec, out, move_clips, fast } => build(&spec, &out, move_clips, fast),

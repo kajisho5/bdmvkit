@@ -12,8 +12,9 @@ import sys
 import tempfile
 import textwrap
 import unittest
+from pathlib import Path
 
-from bdmvkit import BdmvError, hdmv, igs, nav, pgs, program
+from bdmvkit import BdmvError, Disc, MenuButton, hdmv, igs, nav, pgs, program
 from bdmvkit.disc import from_description
 from tests.test_rust_parity import ENCODE_OK, ROOT, clip
 
@@ -91,7 +92,8 @@ class WriteProgram(unittest.TestCase):
                      menus=[menu(default="zz")])
 
     def test_video(self):
-        self.refused("video '2160': a disc is \"1080\" or \"720\"", [title()], video="2160")
+        for video in ("4320", "1080p"):
+            self.refused(f"video '{video}': a disc is \"1080\", \"720\" or \"2160\"", [title()], video=video)
 
     def test_empty_title_id(self):
         self.write([title(""), title("2", "b.m2ts", end="chapter::1")])
@@ -105,6 +107,58 @@ class WriteProgram(unittest.TestCase):
             self.assertTrue(os.path.exists(self.path(f"out/BDMV/STREAM/{n:05d}.m2ts")))
         self.assertFalse(os.path.exists(self.path("a.m2ts")))
         self.assertFalse(os.path.exists(self.path("b.m2ts")))
+
+    def in_the_disc(self, *names):
+        """The clips a.m2ts, b.m2ts ... as clips 1, 2 ... of the folder the
+        disc is written into: their paths, and each file's bytes."""
+        folder = self.path("out/BDMV/STREAM")
+        os.makedirs(folder)
+        paths = [os.path.join(folder, f"{k:05d}.m2ts") for k in range(1, len(names) + 1)]
+        for name, path in zip(names, paths):
+            shutil.copyfile(self.path(name), path)
+        return paths, [Path(path).read_bytes() for path in paths]
+
+    def test_a_clip_is_not_written_over_before_it_is_read(self):
+        (one, two), data = self.in_the_disc("a.m2ts", "b.m2ts")
+        os.symlink(self.path("out"), self.path("link"))
+        by_link = self.path("link/BDMV/STREAM/00001.m2ts")
+        words = "in the folder this disc is written into, where the disc's own clip 00001.m2ts would be written over it"
+        link = program.Menu("m", self.path("m.m2ts"), [program.Button("b", "title:1", transition="t")])
+        for titles, kw in (([title(clip_=two), title("2", one)], {}), ([title(clip_="m.m2ts"), title("2", one)], {}),
+                           ([title(clip_="m.m2ts"), title("2", by_link)], {}),
+                           ([title(clip_=two)], {"menus": [menu(clip_=one)]}),
+                           ([title(clip_=two, angles=[one])], {}), ([title(clip_=two, tail=one)], {}),
+                           ([title(clip_=two)], {"menus": [link], "transitions": {"t": one}})):
+            for move in (False, True):
+                with self.subTest(clips=[t.clip for t in titles], move=move, **kw):
+                    self.refused(words, titles, move=move, **kw)
+                    self.assertEqual([Path(path).read_bytes() for path in (one, two)], data)
+        # nothing was written, not even a folder
+        self.assertEqual((os.listdir(self.path("out")), os.listdir(self.path("out/BDMV"))), (["BDMV"], ["STREAM"]))
+
+    def test_clips_of_the_folder_that_can_be_written(self):
+        # each where it stays, and one read before it is written over
+        (one, two), data = self.in_the_disc("a.m2ts", "b.m2ts")
+        self.write([title(clip_=one), title("2", two)], move=True)
+        whole = [Path(path).read_bytes() for path in (one, two)]
+        self.assertEqual([w[:len(d)] for w, d in zip(whole, data)], data)
+        self.write([title(clip_=two), title("2", "m.m2ts")])
+        self.assertEqual(Path(one).read_bytes(), whole[1])
+        data = Path(self.path("m.m2ts")).read_bytes()
+        self.assertEqual(Path(two).read_bytes()[:len(data)], data)
+
+    def test_a_disc_made_over_its_own_clips(self):
+        # Disc.write makes the clips with a pop-up menu before the others are read
+        (one, two), data = self.in_the_disc("a.m2ts", "b.m2ts")
+        for popup, clips in ((1, [self.path("m.m2ts"), one]), (2, [two, self.path("m.m2ts")]), (1, [one])):
+            disc = Disc()
+            for path in clips:
+                disc.add_title(path)
+            disc.add_popup(popup, [MenuButton("b", 0, 0, self.path("none.png"), action="title:1")])
+            with self.subTest(popup=popup, clips=clips), self.assertRaises(BdmvError) as e:
+                disc.write(self.path("out"))
+            self.assertIn("would be written over it before it is read", e.exception.message)
+            self.assertEqual([Path(path).read_bytes() for path in (one, two)], data)
 
     def test_times_that_wrap(self):
         for name in ("wrap.m2ts", "atwrap.m2ts"):
@@ -205,6 +259,31 @@ class DiscDescription(unittest.TestCase):
                  "not an object")):
             with self.subTest(spec=spec):
                 self.refused(spec, message)
+
+    def test_what_only_a_program_can_have(self):
+        # (it was built as if the key were not there)
+        btn = {"id": "a", "x": 0, "y": 0, "selected": "a.png"}
+        menu = {"id": "m", "background": "m.png", "buttons": [btn]}
+        t = {"clip": "a.m2ts"}
+        for key, value in (("video", "1080p"), ("video", 720), ("ts_rate", 3_500_000), ("dynamic_range", "hdr10"),
+                           ("color_space", "bt2020"), ("ready", [{}]), ("tail", "b.m2ts"), ("tail_audio", [["ac3", 2, "en"]]),
+                           ("hold", True)):
+            self.refused({"titles": [t, {**t, key: value}]},
+                         f"the disc description: titles[1].{key} cannot be set in it; write such a disc with "
+                         f"bdmvkit.nav.write_program (program.Title.{key})")
+        for spec, where, what in (
+                ({"video": "720"}, "video", "Program.video"), ({"transitions": {"t": "t.m2ts"}}, "transitions",
+                                                               "Program.transitions"),
+                ({"menus": [{**menu, "dynamic_range": "hdr10"}]}, "menus[0].dynamic_range", "Menu.dynamic_range"),
+                ({"menus": [{**menu, "buttons": [{**btn, "transition": "t"}]}]}, "menus[0].buttons[0].transition",
+                 "Button.transition"),
+                ({"titles": [{**t, "popup": {"buttons": [{**btn, "transition": "t"}]}}]},
+                 "titles[0].popup.buttons[0].transition", "Button.transition")):
+            self.refused({"titles": [t], **spec}, f"the disc description: {where} cannot be set in it; write such a disc "
+                         f"with bdmvkit.nav.write_program (program.{what})")
+        # what asks for nothing else than what is built is no error
+        from_description({"titles": [{**t, "video": "1080", "ts_rate": None, "dynamic_range": "sdr", "hold": False,
+                                      "tail": None}], "video": 1080, "transitions": {}}, "/b")
 
     def test_forced_subtitle(self):
         disc, play_all = from_description({"titles": [{"clip": "a.m2ts", "subtitles": ["en", "ja"],

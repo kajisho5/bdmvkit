@@ -86,11 +86,11 @@ def scan_m2ts(path, video_pid=VIDEO_PID):
                     [tuple(e) for e in entries])
 
 
-def null_packets(n, arrival):
+def null_packets(n, arrival, ts_rate=TS_RATE):
     """`n` source packets with nothing in them (PID 0x1FFF), each arriving
-    one packet's time (at TS_RATE, on the 27 MHz clock; 30 bits) after the
-    one before, the first after a packet that arrived at `arrival`."""
-    step = round(188 * 27_000_000 / TS_RATE)
+    one packet's time (at `ts_rate` bytes/s, on the 27 MHz clock; 30 bits)
+    after the one before, the first after a packet that arrived at `arrival`."""
+    step = -(-188 * 27_000_000 // ts_rate)       # (rounded up: never faster than the rate)
     return b"".join(((arrival + k * step) & 0x3FFFFFFF).to_bytes(4, "big") +
                     bytes([0x47, NULL_PID >> 8, NULL_PID & 0xFF, 0x10]) + b"\xff" * 184
                     for k in range(1, n + 1))
@@ -102,13 +102,14 @@ def missing_packets(packets):
     return -packets % UNIT_PACKETS
 
 
-def fill_last_unit(path):
+def fill_last_unit(path, ts_rate=TS_RATE):
     """Fill the last aligned unit of the clip `path` with null packets, in
     place, and return how many it took. A clip on a disc is a whole number
     of aligned units (32 source packets, 6144 bytes: three sectors), and a
     player reads it by the unit; ffmpeg stops at the last packet, wherever
-    that is. (Written at the place the file ended, not appended: two writers
-    of one file, a hard link in two builds, leave the same bytes.)"""
+    that is. `ts_rate`: the clip's transport rate, bytes/s. (Written at the
+    place the file ended, not appended: two writers of one file, a hard link
+    in two builds, leave the same bytes.)"""
     size = os.path.getsize(path)
     n = 0 if size % 192 else missing_packets(size // 192)
     if n:
@@ -116,7 +117,7 @@ def fill_last_unit(path):
             f.seek(size - 192)
             arrival = int.from_bytes(f.read(4), "big") & 0x3FFFFFFF
             f.seek(size)
-            f.write(null_packets(n, arrival))
+            f.write(null_packets(n, arrival, ts_rate))
     return n
 
 

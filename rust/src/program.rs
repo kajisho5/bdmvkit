@@ -5,7 +5,9 @@
 //!   menu:<id>:<button>  lastmenu  resume  audio:<n>  subtitle:<n>|off  stop
 
 use crate::errors::{bdmv, Result};
-use crate::formats::{rate_code, Fps, MAX_ANGLES, MAX_AUDIO_TRACKS};
+use crate::formats::{color_space_code, dynamic_range_code, rate_code, Fps, AUDIO_PID, MAX_ANGLES, MAX_AUDIO_TRACKS,
+                     PG_PID, TS_RATE, VIDEO_PID};
+use crate::playlist::StreamEntry;
 use crate::py::{int_of, repr_str, Num};
 use crate::uops;
 
@@ -93,6 +95,45 @@ pub struct Title {
     pub tail: Option<String>,
     /// The sound tracks of that clip (None: the title's own).
     pub tail_audio: Option<Vec<Audio>>,
+    /// Its own kind of picture (None: the Program's `video`), one of
+    /// title_video's: "1080p", 1080 lines progressive at 23.976, 50 or
+    /// 59.94, for a player of AVCHD Progressive; "1080" or "720" too.
+    pub video: Option<String>,
+    /// Its clips' transport rate, bytes/s (None: formats::ts_rate).
+    pub ts_rate: Option<i64>,
+    /// "sdr" or "hdr10": on a disc of 2160 lines.
+    pub dynamic_range: String,
+    /// "bt709" or "bt2020" there (None: HDR10 bt2020, SDR bt709).
+    pub color_space: Option<String>,
+    /// The title is these clips, used as they are, one after the other, and
+    /// has no `clip` (""), angles or pop-up menu. `chapters` count from its
+    /// start over all of them. `audio` and `subtitles` say which track is the
+    /// default or forced, one for each that the pieces list; fps, video,
+    /// ts_rate, dynamic_range, color_space and tail_audio are its tail's
+    /// (nav::ready_picture: the ones to give when nobody says them).
+    pub ready: Vec<ReadyPiece>,
+}
+
+/// program.ReadyPiece: a clip that is on a disc already, or a part of one
+/// (cut::cut_clip), used again as it is: a play item of its own in its title.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ReadyPiece {
+    /// The .m2ts, whole aligned units.
+    pub clip: String,
+    /// Its clip information, written byte for byte.
+    pub clpi: Vec<u8>,
+    /// Its video and the sound and subtitle tracks the title has, each kind
+    /// in the title's order. What is not listed stays in the clip, and no
+    /// player shows it.
+    pub streams: Vec<StreamEntry>,
+    /// Where it plays from (IN) and to (OUT): 45 kHz, on its own time line.
+    pub first: i64,
+    pub end: i64,
+    /// connection_condition: 1, or 5 or 6 of a seamless join: for two clips
+    /// that a disc plays one after the other so and that follow each other
+    /// here too, neither of them cut in between (what such clips must fulfil
+    /// is not checked).
+    pub connection: i64,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -109,6 +150,8 @@ pub struct Menu {
     pub end: Option<String>,
     pub music: bool,
     pub prohibit: Vec<String>,
+    /// "sdr" or "hdr10", its transitions' too: on a disc of 2160 lines.
+    pub dynamic_range: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -134,6 +177,7 @@ pub struct Program {
     pub first_play: Option<String>,
     pub title_key: Option<String>,
     pub fps: Option<Fps>,
+    /// "1080", "720" or "2160" (Ultra HD Blu-ray: HEVC clips)
     pub video: String,
     /// name -> encoded .m2ts, in the dict's order
     pub transitions: Vec<(String, String)>,
@@ -142,6 +186,101 @@ pub struct Program {
 /// What a button with a transition does: (transition, action, override,
 /// audio, subtitle).
 pub type TransitionKey = (Option<String>, Option<String>, Option<String>, Option<i64>, Option<i64>);
+
+/// program.TITLE_VIDEO: the kinds of picture a title may have on a disc of
+/// the kind `video` (none: there is no such disc).
+pub fn title_video(video: &str) -> &'static [&'static str] {
+    match video {
+        "1080" | "720" => &["1080", "1080p", "720"],
+        "2160" => &["2160"],
+        _ => &[],
+    }
+}
+
+/// A title or a menu.
+pub enum Played<'a> {
+    Title(&'a Title),
+    Menu(&'a Menu),
+}
+
+impl Played<'_> {
+    pub fn dynamic_range(&self) -> &str {
+        match self {
+            Played::Title(t) => &t.dynamic_range,
+            Played::Menu(m) => &m.dynamic_range,
+        }
+    }
+}
+
+/// program._check_ready: a title of ready clips that cannot be written, as
+/// far as it can be said without its files (nav::check_ready).
+fn check_ready(title: &Title) -> Result<()> {
+    let id = repr_str(&title.id);
+    for (what, there) in [("a clip of its own", !title.clip.is_empty()),
+                          ("a pop-up menu", title.popup || !title.popup_buttons.is_empty()),
+                          ("pictures held until Next", title.hold), ("angles", !title.angles.is_empty())] {
+        if there {
+            return bdmv(format!("title {id} is made of clips used as they are; it cannot have {what} as well"));
+        }
+    }
+    for (k, piece) in title.ready.iter().enumerate() {
+        let place = format!("title {id}, ready clip {}", k + 1);
+        if ![1, 5, 6].contains(&piece.connection) {
+            return bdmv(format!("{place}: a connection of {}; it is 1, 5 or 6", piece.connection));
+        }
+        if k == 0 && piece.connection != 1 {
+            return bdmv(format!("{place}: a connection of {}; the first clip joins none before it, so its own is 1",
+                                piece.connection));
+        }
+        if !(0 <= piece.first && piece.first < piece.end && piece.end <= 0xFFFF_FFFF) {
+            return bdmv(format!("{place}: from {} to {} (45 kHz) is not a span of time", piece.first, piece.end));
+        }
+        let (mut pids, mut sound, mut subtitles) = (Vec::new(), 0, 0);
+        for s in &piece.streams {
+            if s.attributes.len() != 5 {
+                return bdmv(format!("{place}: stream {:#06x} has {} bytes of attributes, not 5", s.pid,
+                                    s.attributes.len()));
+            }
+            let coding = s.attributes[0];
+            // the PIDs of the streams a ready clip may list: the first and how many
+            let (first, n) = match s.kind() {
+                Some("video") => (VIDEO_PID, 1),
+                Some("audio") => {
+                    sound += 1;
+                    (AUDIO_PID, MAX_AUDIO_TRACKS as i64)
+                }
+                Some(_) => {
+                    subtitles += 1;
+                    (PG_PID, 32)
+                }
+                None => {
+                    return bdmv(format!("{place}: stream {:#06x} is of type {coding:#04x}; a clip used as it is lists \
+                                         its video, sound tracks and picture subtitles (buttons lead into the disc \
+                                         they come from)", s.pid));
+                }
+            };
+            if !(first..first + n).contains(&s.pid) {
+                return bdmv(format!("{place}: stream {:#06x} of type {coding:#04x} is not in the PIDs {first:#06x} to \
+                                     {:#06x}", s.pid, first + n - 1));
+            }
+            if pids.contains(&s.pid) {
+                return bdmv(format!("{place}: stream {:#06x} is listed twice", s.pid));
+            }
+            pids.push(s.pid);
+        }
+        if !pids.contains(&VIDEO_PID) {
+            return bdmv(format!("{place}: its video (stream {VIDEO_PID:#06x}) is not listed"));
+        }
+        for (listed, what, tracks) in [(sound, "sound", title.audio.len()),
+                                       (subtitles, "subtitle", title.subtitles.len())] {
+            if listed != tracks {
+                return bdmv(format!("{place} lists {listed} {what} track(s) and the title has {tracks}; a track a \
+                                     viewer chose must be in every clip"));
+            }
+        }
+    }
+    Ok(())
+}
 
 pub fn transition_key(b: &Button) -> TransitionKey {
     (b.transition.clone(), b.action.clone(), b.override_.clone(), b.audio, b.subtitle)
@@ -209,6 +348,28 @@ impl Program {
             }
         }
         out
+    }
+
+    /// The menus with a button that plays transition `name`.
+    pub fn transition_menus(&self, name: &str) -> Vec<&Menu> {
+        self.menus.iter().filter(|m| m.buttons.iter().any(|b| b.transition.as_deref() == Some(name))).collect()
+    }
+
+    /// program.plays_first: the title or menu the disc starts with.
+    pub fn plays_first(&self) -> Result<Played<'_>> {
+        let mut action = truthy(&self.first_play).unwrap_or("stop").to_string();
+        if let ("lastmenu", Some(m)) = (action.as_str(), self.menus.first()) {
+            // (no menu was shown yet: the player goes to the Top Menu)
+            action = truthy(&self.title_key).map_or_else(|| format!("menu:{}", m.id), String::from);
+        }
+        let (kind, ident, _) = parse_action(&action)?;
+        let id = ident.unwrap_or_default();
+        Ok(match kind.as_str() {
+            "menu" => Played::Menu(self.menu(&id)),
+            "playlist" => Played::Title(self.title(&self.playlist(&id).items[0].title)),
+            "title" | "chapter" => Played::Title(self.title(&id)),
+            _ => Played::Title(&self.titles[0]),
+        })
     }
 
     /// {menu id: button ids} that links open with that button selected.
@@ -283,7 +444,7 @@ impl Program {
                 return bdmv(format!("title {} has {} sound tracks; a Blu-ray title has at most {MAX_AUDIO_TRACKS}",
                                     repr_str(&t.id), t.audio.len()));
             }
-            for (k, a) in t.audio.iter().enumerate() {
+            for (k, a) in t.audio.iter().enumerate().filter(|_| t.ready.is_empty()) {
                 if let Err(crate::errors::Error::Bdmv(m)) = rate_code(a.coding, a.rate) {
                     return bdmv(format!("title {}, sound track {}: {m}", repr_str(&t.id), k + 1));
                 }
@@ -293,6 +454,9 @@ impl Program {
                     return bdmv(format!("title {}: its tail has {} sound tracks and the title {}; the track a \
                                          viewer chose must be in both", repr_str(&t.id), tail.len(), t.audio.len()));
                 }
+            }
+            if !t.ready.is_empty() {
+                check_ready(t)?;
             }
         }
         let names: Vec<&str> = uops::KEYS.iter().map(|(n, _)| *n).collect();
@@ -332,9 +496,10 @@ impl Program {
                                      be in angle 1's clip alone)", repr_str(&t.id)));
             }
         }
-        if self.video != "1080" && self.video != "720" {
-            return bdmv(format!("video {}: a disc is \"1080\" or \"720\"", repr_str(&self.video)));
+        if title_video(&self.video).is_empty() {
+            return bdmv(format!("video {}: a disc is \"1080\", \"720\" or \"2160\"", repr_str(&self.video)));
         }
+        self.check_pictures()?;
         for t in &self.titles {
             for c in &t.chapters {
                 if !finite(*c) {
@@ -372,6 +537,55 @@ impl Program {
                     return bdmv(format!("playlist {}: chapters {} to {last} of title {} are not a range \
                                          (chapters count from 1)", repr_str(&p.id), it.first, repr_str(&it.title)));
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// Program._check_pictures: a title's or menu's picture that this disc
+    /// cannot have: its kind, its transport rate, its dynamic range.
+    fn check_pictures(&self) -> Result<()> {
+        let (kinds, uhd) = (title_video(&self.video), self.video == "2160");
+        for t in &self.titles {
+            if let Some(v) = t.video.as_deref().filter(|v| !kinds.contains(v)) {
+                let names: Vec<String> = kinds.iter().map(|k| format!("\"{k}\"")).collect();
+                return bdmv(format!("title {}: video {}: a title of a \"{}\" disc is {}", repr_str(&t.id), repr_str(v),
+                                    self.video, names.join(" or ")));
+            }
+            // (2160 lines: up to what the 32-bit field holds; no public
+            // description named in the README gives a maximum)
+            let top = if uhd { 0xFFFF_FFFF } else { TS_RATE };
+            if let Some(r) = t.ts_rate.filter(|r| !(1..=top).contains(r)) {
+                return bdmv(format!("title {}: a transport rate of {r} bytes/s is outside 1 to {top}",
+                                    repr_str(&t.id)));
+            }
+        }
+        let things = self.titles.iter().map(|t| ("title", &t.id, &t.dynamic_range, t.color_space.as_deref()))
+            .chain(self.menus.iter().map(|m| ("menu", &m.id, &m.dynamic_range, None)));
+        for (kind, id, range, space) in things {
+            let id = repr_str(id);
+            if dynamic_range_code(range).is_none() {
+                return bdmv(format!("{kind} {id}: dynamic range {} is not \"sdr\" or \"hdr10\"", repr_str(range)));
+            }
+            if let Some(s) = space.filter(|s| color_space_code(s).is_none()) {
+                return bdmv(format!("{kind} {id}: colour space {} is not \"bt709\" or \"bt2020\"", repr_str(s)));
+            }
+            if !uhd && (range != "sdr" || space == Some("bt2020")) {
+                return bdmv(format!("{kind} {id}: HDR10 and BT.2020 are for a disc of 2160 lines (video \"2160\"), \
+                                     not \"{}\"", self.video));
+            }
+            if range == "hdr10" && space == Some("bt709") {
+                return bdmv(format!("{kind} {id}: HDR10 is in BT.2020, not BT.709"));
+            }
+        }
+        let mut names: Vec<&str> = self.menus.iter().flat_map(|m| m.buttons.iter())
+            .filter_map(|b| truthy(&b.transition)).collect();
+        names.sort();
+        for name in names {
+            let menus = self.transition_menus(name);
+            if menus.iter().any(|m| m.dynamic_range != menus[0].dynamic_range) {
+                return bdmv(format!("transition {}: SDR and HDR10 menus share it; each needs a clip of its own",
+                                    repr_str(name)));
             }
         }
         Ok(())

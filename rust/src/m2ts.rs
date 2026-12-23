@@ -7,7 +7,7 @@ use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 
 use crate::errors::{bdmv, index_error, open, os_error, read_up_to, uncaught, Result};
-use crate::formats::{NULL_PID, TS_RATE, UNIT_PACKETS};
+use crate::formats::{NULL_PID, UNIT_PACKETS};
 
 pub const VIDEO_PID: i64 = 0x1011;
 pub const PMT_PID: i64 = 0x0100;
@@ -32,7 +32,7 @@ pub struct ClipScan {
     pub entries: Vec<(i64, i64, i64)>,
 }
 
-fn pts_at(b: &[u8], i: usize) -> i64 {
+pub(crate) fn pts_at(b: &[u8], i: usize) -> i64 {
     ((b[i] as i64 >> 1) & 7) << 30
         | (b[i + 1] as i64) << 22
         | (b[i + 2] as i64 >> 1) << 15
@@ -160,11 +160,11 @@ pub fn scan_m2ts(path: &str, video_pid: i64) -> Result<ClipScan> {
 }
 
 /// m2ts.null_packets: `n` source packets with nothing in them (PID 0x1FFF),
-/// each arriving one packet's time (at TS_RATE, on the 27 MHz clock; 30
-/// bits) after the one before, the first after a packet that arrived at
+/// each arriving one packet's time (at `ts_rate` bytes/s, on the 27 MHz
+/// clock; 30 bits) after the one before, the first after a packet that arrived at
 /// `arrival`.
-pub fn null_packets(n: i64, arrival: i64) -> Vec<u8> {
-    let step = 188 * 27_000_000 / TS_RATE;
+pub fn null_packets(n: i64, arrival: i64, ts_rate: i64) -> Vec<u8> {
+    let step = (188 * 27_000_000 + ts_rate - 1) / ts_rate; // (rounded up: never faster than the rate)
     let mut out = Vec::with_capacity(192 * n as usize);
     for k in 1..=n {
         out.extend_from_slice(&(((arrival + k * step) & 0x3FFF_FFFF) as u32).to_be_bytes());
@@ -183,7 +183,8 @@ pub fn missing_packets(packets: i64) -> i64 {
 /// m2ts.fill_last_unit: fill the last aligned unit of a clip with null
 /// packets, in place, and return how many it took (written at the place the
 /// file ended, not appended: two writers of one file leave the same bytes).
-pub fn fill_last_unit(path: &str) -> Result<i64> {
+/// `ts_rate`: the clip's transport rate, bytes/s.
+pub fn fill_last_unit(path: &str, ts_rate: i64) -> Result<i64> {
     let size = std::fs::metadata(path).map_err(|e| os_error(&e, path))?.len();
     let n = if size % 192 != 0 { 0 } else { missing_packets((size / 192) as i64) };
     if n > 0 {
@@ -192,7 +193,7 @@ pub fn fill_last_unit(path: &str) -> Result<i64> {
         f.seek(SeekFrom::Start(size - 192)).map_err(|e| os_error(&e, path))?;
         f.read_exact(&mut stamp).map_err(|e| os_error(&e, path))?;
         f.seek(SeekFrom::Start(size)).map_err(|e| os_error(&e, path))?;
-        f.write_all(&null_packets(n, (u32::from_be_bytes(stamp) & 0x3FFF_FFFF) as i64))
+        f.write_all(&null_packets(n, (u32::from_be_bytes(stamp) & 0x3FFF_FFFF) as i64, ts_rate))
             .map_err(|e| os_error(&e, path))?;
     }
     Ok(n)

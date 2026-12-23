@@ -268,6 +268,11 @@ impl Disc {
                 angles: t.angles.clone(),
                 tail: None,
                 tail_audio: None,
+                video: None,
+                ts_rate: None,
+                dynamic_range: "sdr".into(),
+                color_space: None,
+                ready: vec![],
             });
         }
         let mut menus = Vec::new();
@@ -283,6 +288,7 @@ impl Disc {
                 fps: Some((Num::Int(m.fps.0), Num::Int(m.fps.1))), default: m.default.clone(), still, still_time,
                 loop_point: if still { None } else { m.loop_point }, loop_: m.loop_, end: m.end.clone(),
                 music: truthy(&m.music), prohibit: m.prohibit.clone(),
+                dynamic_range: "sdr".into(),
             });
         }
         let first_menu = self.menus.first().map(|m| format!("menu:{}", m.id));
@@ -291,6 +297,26 @@ impl Disc {
             first_play: if truthy(&self.first_play) { self.first_play.clone() } else { first_menu },
             title_key: self.title_key.clone(), fps: None, video: "1080".into(), transitions: vec![],
         })
+    }
+
+    /// Disc._check_overwritten: nav::check_overwritten for all that write
+    /// does: the menus' clips and those with a pop-up menu are made in
+    /// `out_dir` before write_program puts the others there.
+    fn check_overwritten(&self, out_dir: &str) -> Result<()> {
+        let mut plan: Vec<(&str, Option<usize>)> = Vec::new();
+        let n = self.titles.len();
+        for (k, m) in self.menus.iter().enumerate() {
+            plan.extend([("", Some(n + 1 + k)), (&m.background, None)]);
+            plan.extend(m.music.as_deref().filter(|x| !x.is_empty()).map(|x| (x, None)));
+        }
+        for (n, ..) in &self.popups {
+            plan.extend([("", Some(*n)), (&self.titles[n - 1].clip, None)]);
+        }
+        plan.extend(self.titles.iter().enumerate().filter(|(k, _)| self.popup(k + 1).is_none())
+                    .map(|(k, t)| (t.clip.as_str(), Some(k + 1))));
+        plan.extend(self.titles.iter().flat_map(|t| &t.angles).enumerate()
+                    .map(|(k, a)| (a.as_str(), Some(n + self.menus.len() + 1 + k))));
+        nav::check_overwritten(&plan, out_dir)
     }
 
     /// Disc.write: the BDMV folder in `out_dir`, the menus' clips encoded.
@@ -305,6 +331,7 @@ impl Disc {
         }
         let nav_prog = prog.clone();
         let nav = Navigation::new(&nav_prog)?;
+        self.check_overwritten(out_dir)?;
         nav::makedirs(&join(&join(out_dir, "BDMV"), "STREAM"))?;
         let stream = |k: usize| join(&join(&join(out_dir, "BDMV"), "STREAM"), &format!("{k:05}.m2ts"));
         for (k, m) in self.menus.iter().enumerate() {
@@ -539,7 +566,30 @@ fn item(where_: &str, v: &Json) -> Result<()> {
 }
 
 fn json_button(where_: &str, v: &Json) -> Result<()> {
-    check(where_, v, &BUTTON)
+    check(where_, v, &BUTTON)?;
+    program_only(where_, v, "Button", &["transition"])
+}
+
+/// disc._PROGRAM_ONLY: `keys` of the kind `kind`, which a program can have and
+/// a disc description cannot, and which would do nothing; but for the values
+/// that ask for nothing else than what is built.
+fn program_only(where_: &str, o: &Json, kind: &str, keys: &[&str]) -> Result<()> {
+    for key in keys {
+        let Some(v) = o.get(key).filter(|v| v.truthy()) else { continue };
+        let same = match v {
+            Json::Str(s) => matches!((*key, s.as_str()), ("video", "1080") | ("dynamic_range", "sdr") |
+                                                         ("color_space", "bt709")),
+            Json::Int(i) => *key == "video" && *i == 1080,
+            Json::Float(x) => *key == "video" && *x == 1080.0,
+            _ => false,
+        };
+        if !same {
+            let dot = if where_.is_empty() { "" } else { "." };
+            return bdmv(format!("the disc description: {where_}{dot}{key} cannot be set in it; write such a disc with \
+                                 bdmvkit.nav.write_program (program.{kind}.{key})"));
+        }
+    }
+    Ok(())
 }
 
 /// What each value of a list must be.
@@ -642,8 +692,22 @@ pub fn check_description(spec: &Json) -> Result<()> {
         return bdmv(format!("the disc description must be an object, not {}", kind(spec)));
     }
     check("", spec, &TOP)?;
+    let uhd = match spec.get("video") {
+        Some(Json::Str(s)) => s == "2160",
+        Some(Json::Int(i)) => *i == 2160,
+        Some(Json::Float(x)) => *x == 2160.0,
+        _ => false,
+    };
+    if uhd {
+        return bdmv("the disc description: a disc of 2160 lines cannot be built from it, as bdmvkit's own encoder makes \
+                     H.264 alone. Encode HEVC clips and write them with bdmvkit.nav.write_program (Program.video \
+                     \"2160\")");
+    }
+    program_only("", spec, "Program", &["video", "transitions"])?;
     for (n, t) in list_of(spec, "titles").iter().enumerate() {
         check(&format!("titles[{n}]"), t, &TITLE)?;
+        program_only(&format!("titles[{n}]"), t, "Title", &["video", "ts_rate", "dynamic_range", "color_space", "ready",
+                                                           "tail", "tail_audio", "hold"])?;
         if let Some(p) = t.get("popup").filter(|p| p.truthy()) {
             check(&format!("titles[{n}].popup"), p, &POPUP)?;
             each(&format!("titles[{n}].popup.buttons"), p.get("buttons").unwrap_or(&Json::Arr(vec![])),
@@ -655,6 +719,7 @@ pub fn check_description(spec: &Json) -> Result<()> {
     }
     for (n, m) in list_of(spec, "menus").iter().enumerate() {
         check(&format!("menus[{n}]"), m, &MENU)?;
+        program_only(&format!("menus[{n}]"), m, "Menu", &["dynamic_range"])?;
         each(&format!("menus[{n}].buttons"), m.get("buttons").unwrap_or(&Json::Arr(vec![])), &Each::Own(json_button))?;
     }
     Ok(())

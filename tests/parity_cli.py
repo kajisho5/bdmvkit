@@ -23,6 +23,11 @@ This driver adds, for them:
   with pgs.unrle), as text, each object's pixels as their zlib CRC-32;
 * `ig SPEC.json OUT`: igs.ig_stream for buttons whose state pictures are
   raw RGBA files (igs.quantize and igs.auto_nav within), written to OUT;
+* `readclpi FILE.clpi`: clip.read_clpi, as text;
+* `cutclip CLIP.m2ts FILE.clpi FIRST END OUT.m2ts`: cut.cut_clip, the new
+  clip's information written to OUT.m2ts.clpi; prints the rest of its Cut and
+  what its `progress` was told;
+* `shiftsup FILE.sup BY OUT.sup`: pgs.shift;
 * `encodeclip SPEC.json`: encode.encode_clip with the options the `encode`
   command does not give (several sound tracks, LPCM or copied sound,
   subtitle streams, a peak and an average video bit rate);
@@ -32,12 +37,16 @@ This driver adds, for them:
 The JSON of `program`: {"titles": [TITLE], "playlists": [{"id", "items":
 [{"title", "first", "last"}], "order", "end"}], "menus": [{"id", "clip",
 "buttons": [BUTTON], "fps", "default", "still", "still_time",
-"loop_point", "loop", "end", "music", "prohibit"}], "first_play",
+"loop_point", "loop", "end", "music", "prohibit", "dynamic_range"}], "first_play",
 "title_key", "fps", "video", "transitions": {name: clip}}, a TITLE {"id",
 "clip", "fps": [num, den], "chapters", "audio": [{"coding", "channels",
 "lang", "default", "rate"}], "subtitles": [{"lang", "default", "forced"}],
 "end", "prohibit", "popup", "popup_buttons": [BUTTON], "hold", "angles":
-[clip], "tail": clip, "tail_audio": as "audio"}, a BUTTON
+[clip], "tail": clip, "tail_audio": as "audio", "video", "ts_rate",
+"dynamic_range", "color_space", "ready": [{"clip", "clpi": FILE,
+"streams": [[PID, the attributes in hex]], "first", "end", "connection"}]}
+(of a ready one "connection" alone may be left out, and the title's "clip"
+then), a BUTTON
 {"id", "action", "audio", "subtitle", "transition", "override"}; ids and
 clips are required, every other key may be left out (the dataclasses'
 defaults).
@@ -69,11 +78,13 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from bdmvkit import BdmvError, encode, igs, m2ts, nav, pgs, program  # noqa: E402
+from bdmvkit import BdmvError, clip, cut, encode, igs, m2ts, nav, pgs, program  # noqa: E402
 from bdmvkit.disc import from_description  # noqa: E402
 from bdmvkit.formats import MAX_VIDEO_BPS  # noqa: E402
+from bdmvkit.playlist import StreamEntry  # noqa: E402
 
-COMMANDS = ("scan", "pids", "retype", "program", "sup", "readsup", "ig", "encodeclip", "disc")
+COMMANDS = ("scan", "pids", "retype", "program", "sup", "readsup", "ig", "readclpi", "cutclip", "shiftsup",
+            "encodeclip", "disc")
 
 
 def scan(args):
@@ -109,22 +120,31 @@ def _audio(tracks):
                           a.get("rate", 48000)) for a in tracks]
 
 
+def _ready(r):
+    return program.ReadyPiece(r["clip"], _read(r["clpi"]), [StreamEntry(p, bytes.fromhex(a)) for p, a in r["streams"]],
+                              r["first"], r["end"], r.get("connection", 1))
+
+
 def _program(spec):
     titles = [program.Title(
-        t["id"], t["clip"], _fps(t.get("fps", [24000, 1001])), list(t.get("chapters", [0.0])),
+        t["id"], t.get("clip") if t.get("ready") else t["clip"], _fps(t.get("fps")),
+        list(t.get("chapters", [0.0])),
         _audio(t.get("audio", [])),
         [program.Subtitle(s.get("lang", "und"), bool(s.get("default", False)), bool(s.get("forced", False)))
          for s in t.get("subtitles", [])],
         t.get("end"), list(t.get("prohibit", [])), bool(t.get("popup", False)),
         [_button(b) for b in t.get("popup_buttons", [])], bool(t.get("hold", False)),
         list(t.get("angles", [])), t.get("tail"),
-        None if t.get("tail_audio") is None else _audio(t["tail_audio"])) for t in spec["titles"]]
+        None if t.get("tail_audio") is None else _audio(t["tail_audio"]), t.get("video"), t.get("ts_rate"),
+        t.get("dynamic_range"), t.get("color_space"), [_ready(r) for r in t.get("ready", [])])
+        for t in spec["titles"]]
     playlists = [program.Playlist(p["id"], [program.PlaylistItem(i["title"], i.get("first", 1), i.get("last"))
                                             for i in p["items"]], p.get("order", "sequential"), p.get("end"))
                  for p in spec.get("playlists", [])]
     menus = [program.Menu(m["id"], m["clip"], [_button(b) for b in m["buttons"]], _fps(m.get("fps")),
                           m.get("default"), bool(m.get("still", True)), m.get("still_time"), m.get("loop_point"),
-                          m.get("loop"), m.get("end"), bool(m.get("music", False)), list(m.get("prohibit", [])))
+                          m.get("loop"), m.get("end"), bool(m.get("music", False)), list(m.get("prohibit", [])),
+                          m.get("dynamic_range", "sdr"))
              for m in spec.get("menus", [])]
     return program.Program(titles, playlists, menus, spec.get("first_play"), spec.get("title_key"),
                            _fps(spec.get("fps")), spec.get("video", "1080"), dict(spec.get("transitions", {})))
@@ -197,6 +217,32 @@ def ig(args):
     print(f"buttons {len(buttons)} bytes {len(data)}")
 
 
+def readclpi(args):
+    c = clip.read_clpi(_read(args.clpi))
+    out = [f"version {c.version.decode()} rate {c.ts_rate} packets {c.packets}",
+           f"sequences {' '.join(map(str, c.sequences))} pcr {c.pcr_pid:#06x} pmt {c.pmt_pid:#06x}",
+           f"from {c.start} to {c.end}", f"{c.kind.hex()} {c.ts_type.hex()}", c.program.hex()]
+    out += [f"{s.pid:#06x} {s.kind or '-'} {s.lang.hex()} {s.attributes.hex()}" for s in c.streams]
+    out += [f"{pts} {spn} {code}" for pts, spn, code in c.entries]
+    print("\n".join(out))
+
+
+def cutclip(args):
+    seen = []
+    made = cut.cut_clip(args.clip, _read(args.clpi), args.first, args.end, args.out,
+                        lambda done, of: seen.append(f"{done} of {of}"))
+    with open(args.out + ".clpi", "wb") as f:
+        f.write(made.clpi)
+    print("\n".join([f"packets {made.packets} from {made.start} to {made.end}"] + seen))
+
+
+def shiftsup(args):
+    data = pgs.shift(_read(args.sup), args.by)
+    with open(args.out, "wb") as f:
+        f.write(data)
+    print(f"bytes {len(data)}")
+
+
 def encodeclip(args):
     spec = _json(args.spec)
     audio = spec.get("audio", "ac3")
@@ -237,6 +283,18 @@ def main(argv=None):
     s.add_argument("spec")
     s.add_argument("out")
     s.add_argument("--move", action="store_true")
+    s = sub.add_parser("readclpi")
+    s.add_argument("clpi")
+    s = sub.add_parser("cutclip")
+    s.add_argument("clip")
+    s.add_argument("clpi")
+    s.add_argument("first", type=int)
+    s.add_argument("end", type=int)
+    s.add_argument("out")
+    s = sub.add_parser("shiftsup")
+    s.add_argument("sup")
+    s.add_argument("by", type=int)
+    s.add_argument("out")
     for name in ("sup", "ig"):
         s = sub.add_parser(name)
         s.add_argument("spec")
@@ -253,7 +311,7 @@ def main(argv=None):
     args = p.parse_args(argv)
     try:
         {"scan": scan, "pids": pids, "retype": retype, "program": write_program, "sup": sup, "readsup": readsup,
-         "ig": ig, "encodeclip": encodeclip, "disc": disc}[args.command](args)
+         "readclpi": readclpi, "cutclip": cutclip, "shiftsup": shiftsup, "ig": ig, "encodeclip": encodeclip, "disc": disc}[args.command](args)
     except (BdmvError, OSError) as e:
         print(f"bdmvkit: {getattr(e, 'message', e)}", file=sys.stderr)
         return 1

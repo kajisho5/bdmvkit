@@ -6,6 +6,8 @@
 //! * `nav` with `program`, `clip`, `playlist`, `hdmv`, `uops`, `formats`:
 //!   a disc's navigation (clip information, playlists, index.bdmv,
 //!   MovieObject.bdmv) written from a program.
+//! * `cut`: a part of a clip as a clip of its own, for a title of clips used
+//!   as they are (`program::ReadyPiece`).
 //! * `pgs`: subtitle tracks (PGS streams) and reading them back; `igs`:
 //!   the Interactive Graphics streams of menus' buttons.
 //! * `plan`: the bit rates of a disc of sessions from a chapter list.
@@ -14,6 +16,7 @@
 
 pub mod clip;
 pub mod contract;
+pub mod cut;
 pub mod disc;
 pub mod encode;
 pub mod errors;

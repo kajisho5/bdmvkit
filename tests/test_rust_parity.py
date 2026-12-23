@@ -15,8 +15,9 @@ in place, a piece at a time, with the section CRC made again) and the
 navigation of a disc (bdmvkit.nav.write_program, with bdmvkit.program,
 clip, playlist, hdmv, uops and formats: clip information, playlists,
 index.bdmv and MovieObject.bdmv, from a program given as JSON), PGS
-subtitles (bdmvkit.pgs: a track from cues, and a track read back) and the
-IG streams of menus (bdmvkit.igs.ig_stream).
+subtitles (bdmvkit.pgs: a track from cues, a track read back, and a track
+moved in time), the IG streams of menus (bdmvkit.igs.ig_stream), and clips
+that are used as they are (clip.read_clpi, cut.cut_clip, Title.ready).
 
 The inputs: clips made byte by byte (key frames, pictures out of order,
 PES packets without a time, adaptation fields, program map tables over
@@ -617,6 +618,19 @@ def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
         "spec.json": json.dumps({"titles": [T("1", "o/BDMV/STREAM/00001.m2ts"),
                                             T("2", "o/BDMV/STREAM/00001.m2ts")]}).encode(),
         "o/BDMV/STREAM/00001.m2ts": clips["a.m2ts"]})
+    at = [f"o/BDMV/STREAM/{k:05d}.m2ts" for k in range(1, 5)]
+    disc_clips = {at[0]: clips["a.m2ts"], at[1]: clips["b.m2ts"]}
+    for name, spec in (
+            ("two titles", {"titles": [T("1", at[1]), T("2", at[0])]}),
+            ("a title and an angle", {"titles": [T("1", at[1], angles=[f"./{at[0]}"])]}),
+            ("a tail", {"titles": [T("1", at[1], tail=at[0])]}),
+            ("a menu", {"titles": [T("1", at[1])], "menus": [{**menu, "clip": at[0], "buttons": [B("p", "title:1")]}]}),
+            ("no clip there", {"titles": [T("1", at[1]), T("2", at[3]), T("3", at[2])]}),
+            ("read before", {"titles": [T("1", at[1]), T("2", at[1])]}),
+            ("another number", {"titles": [T("1", at[0]), T("2", at[0]), T("3", at[1])]})):
+        for argv in ([], ["--move"]):
+            yield f"program, over the disc's own clips: {name} {argv}", Case(
+                ["program", "spec.json", "o", *argv], {"spec.json": json.dumps(spec).encode(), **disc_clips})
     yield "program, a language not of three letters", prog(clips, [T("1", audio=[{"coding": AC3, "lang": "en"}],
                                                                      subtitles=[{"lang": "jpnx"}])])
     yield "program, a language not ASCII", prog(clips, [T("1", subtitles=[{"lang": "j\u00e9n"}])])
@@ -653,7 +667,8 @@ def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
             ("a frame rate of none", dict(titles=[T("1", fps=[30, 1])])),
             ("a frame rate of none, as floats", dict(titles=[T("1", fps=[29.97, 1])])),
             ("50 fps on 1080", dict(titles=[T("1", fps=[50, 1])])),
-            ("a video named 2160", dict(titles=[T("1", fps=[25, 1])], video="2160")),
+            ("a video named 4320", dict(titles=[T("1", fps=[25, 1])], video="4320")),
+            ("H.264 on a disc of 2160 lines", dict(titles=[T("1", fps=[25, 1])], video="2160")),
             ("a video named 1080p", dict(titles=[T("1")], video="1080p")),
             ("a menu's frame rate", dict(titles=[a, b], menus=[{**menu, "fps": [60, 1]}, extra], playlists=[pl])),
             ("a transition's frame rate", dict(titles=[a, b], menus=[menu, extra, tr], playlists=[pl],
@@ -682,6 +697,7 @@ def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
         files["k.m2ts"] = fx / "nokey.m2ts"
         c = prog(files, **spec)
         yield f"program refuses {name}", c
+    yield from picture_cases(fx, clips, T("1"), menu, extra, tr)
     yield "program, no titles key", Case(["program", "spec.json", "out"], {"spec.json": b"{}"})
     yield "program, a title with no id", Case(["program", "spec.json", "out"],
                                               {"spec.json": b'{"titles": [{"clip": "a.m2ts"}]}'})
@@ -700,6 +716,70 @@ def program_cases(fx, clips=None, chapters=(0, 1.0, 2.5, 4.0)):
     yield "program, a clip already in place, by another path", Case(["program", "spec.json", "o", "--move"], {
         "spec.json": json.dumps({"titles": [T("1", "o/BDMV/../BDMV/STREAM/./00001.m2ts")]}).encode(),
         "o/BDMV/STREAM/00001.m2ts": clips["a.m2ts"]})
+
+
+def picture_cases(fx, clips, a, menu, extra, tr):
+    """Titles with a kind of picture and a transport rate of their own, and
+    discs of 2160 lines (0.14)."""
+    p60, camera = {"video": "1080p", "fps": [60000, 1001]}, {"ts_rate": 3_500_000}
+    x = dict(length=13)                                    # (x.m2ts, whose last unit is filled at the rate)
+    yield "program, 1080p59.94 titles at 28 Mbit/s", prog(clips, [
+        T("1", "x.m2ts", **p60, **camera), T("2", "b.m2ts", video="1080p", fps=[25, 1]),
+        T("3", "b.m2ts", video="1080p", tail="x.m2ts"), T("4", "b.m2ts", tail="x.m2ts", **camera),
+        T("5", "b.m2ts", tail="x.m2ts", ts_rate=6_000_000), T("6", "b.m2ts", tail="x.m2ts"),
+        T("7", "x.m2ts", angles=["x.m2ts"], **p60, **camera), T("8", "b.m2ts", video="720", fps=[50, 1])], **x)
+    yield "program, a 1080 title on a 720 disc", prog(clips, [T("1"), T("2", video="1080", fps=[25, 1])], video="720")
+    hevc = [(0x24, 0x1011, b"")] + AUDIO + [(0x90, 0x1200, b"")]
+    uhd = dict(clips)
+    for name, pmt in (("h.m2ts", hevc), ("i.m2ts", [(0x24, 0x1011, b""), (0x91, 0x1400, b"")]),
+                      ("nothing.m2ts", AUDIO)):
+        (fx / name).write_bytes(clip(gops=2, pmt=pmt_packets(pmt_section(pmt))) + more(n=3))
+        uhd[name] = fx / name
+    ac3 = {"coding": AC3, "lang": "eng"}
+    menus = [{**menu, "clip": "i.m2ts", "buttons": [B("p", "title:1", transition="wipe")], "fps": [60000, 1001]},
+             {**extra, "clip": "i.m2ts", "buttons": [B("res", "title:2", transition="fade")], "dynamic_range": "hdr10"}]
+    disc = dict(video="2160", menus=menus, transitions={"wipe": "h.m2ts", "fade": "h.m2ts"}, first_play="menu:main")
+    titles = [T(str(k), "h.m2ts", fps=fps, audio=[ac3], subtitles=[{"lang": "jpn"}], **kw) for k, (fps, kw) in enumerate((
+        ([24000, 1001], {}), ([24, 1], {"dynamic_range": "hdr10"}), ([25, 1], {"color_space": "bt2020"}),
+        ([50, 1], {"video": "2160", "dynamic_range": "hdr10", "angles": ["h.m2ts"], "tail": "h.m2ts"}),
+        ([60000, 1001], {"ts_rate": 13_536_000, "tail": "h.m2ts"}), ([30000, 1001], {"dynamic_range": "hdr10",
+                                                                                 "color_space": "bt2020"})), 1)]
+    yield "program, 2160 lines", prog(uhd, titles, **disc)
+    lists = [{"id": "p", "items": [{"title": "2"}, {"title": "1"}]},
+             {"id": "s", "items": [{"title": "4"}, {"title": "1"}], "order": "shuffle"}]
+    for first, key in (("menu:extra", None), ("title:2", None), ("chapter:2:1", None), ("playlist:p", None),
+                       ("playlist:s", None), ("playall", None), ("stop", None), ("lastmenu", None),
+                       ("lastmenu", "menu:extra"), ("lastmenu", "lastmenu"), (None, "menu:extra")):
+        yield f"program, 2160 lines, first play {first}, Top Menu {key}", prog(
+            uhd, titles, **{**disc, "first_play": first, "title_key": key, "playlists": lists})
+    h, hdr = T("1", "h.m2ts"), {"dynamic_range": "hdr10"}
+    for name, spec in (
+            ("a title of a kind of none", dict(titles=[{**a, "video": "576"}])),
+            ("a title of 2160 lines on a 1080 disc", dict(titles=[{**a, "video": "2160"}])),
+            ("a title of 1080 lines on a 2160 disc", dict(titles=[{**h, "video": "1080p"}], video="2160")),
+            ("1080p at 24", dict(titles=[{**a, "video": "1080p", "fps": [24, 1]}])),
+            ("1080p of a tail at 24", dict(titles=[{**a, "video": "1080p", "fps": [24, 1], "tail": "b.m2ts"}])),
+            ("2160p at 30", dict(titles=[{**h, "fps": [30, 1]}], video="2160")),
+            ("no transport rate", dict(titles=[{**a, "ts_rate": 0}])),
+            ("a transport rate over 48 Mbit/s", dict(titles=[{**a, "ts_rate": 6_000_001}])),
+            ("a transport rate of 33 bits", dict(titles=[{**h, "ts_rate": 1 << 32}], video="2160")),
+            ("a dynamic range of none", dict(titles=[{**h, "dynamic_range": "hlg"}], video="2160")),
+            ("a colour space of none", dict(titles=[{**h, "color_space": "p3"}], video="2160")),
+            ("a menu's dynamic range of none", dict(titles=[h], video="2160",
+                                                    menus=[{**menus[1], "dynamic_range": "HDR10",
+                                                              "buttons": [B("res", "title:1")]}])),
+            ("HDR10 on 1080", dict(titles=[{**a, **hdr}])),
+            ("BT.2020 on 720", dict(titles=[{**a, "color_space": "bt2020"}], video="720")),
+            ("an HDR10 menu on 1080", dict(titles=[a], menus=[{**tr, "id": "t", "buttons": [B("p", "title:1")], **hdr}])),
+            ("HDR10 in BT.709", dict(titles=[{**h, **hdr, "color_space": "bt709"}], video="2160")),
+            ("a transition of two ranges", dict(titles=[h, T("2", "h.m2ts")], video="2160", transitions=disc["transitions"],
+                                                menus=[menus[0], {**menus[1], "buttons": menus[0]["buttons"],
+                                                                  "default": None}])),
+            ("an H.264 menu on 2160", dict(titles=[h], video="2160", menus=[{**menus[0], "clip": "m.m2ts"}],
+                                           transitions=disc["transitions"])),
+            ("a 2160 title with no picture", dict(titles=[T("1", "nothing.m2ts")], video="2160")),
+            ("a missing clip of 2160", dict(titles=[h, T("2", "none.m2ts")], video="2160"))):
+        yield f"program refuses {name}", prog(uhd, **spec)
 
 
 @unittest.skipUnless(CARGO, "needs cargo (the Rust toolchain)")
@@ -1101,6 +1181,224 @@ class TestPlan(Parity):
         self.assertGreater(self.run_cases(plan_cases()), 140)
 
 
+# -- clips used as they are, parts of clips, subtitles moved ------------------------------
+
+def ready_cases(fx):
+    """clip.read_clpi, cut.cut_clip, titles of ready clips and pgs.shift, on
+    the clip of tests/test_cut_clip.py."""
+    from bdmvkit import pgs
+    from bdmvkit.clip import read_clpi
+    from bdmvkit.formats import VideoStream
+    from bdmvkit.m2ts import fill_last_unit, scan_m2ts
+    from tests.test_cut_clip import SOUND, clip as whole_clip, information
+    path = fx / "r.m2ts"
+    path.write_bytes(whole_clip())
+    fill_last_unit(str(path))
+    data, info = path.read_bytes(), information(str(path))
+    k = [p // 2 for p, _, _ in scan_m2ts(str(path)).entries]
+    spn = [s for _, s, _ in scan_m2ts(str(path)).entries]
+    start, end = read_clpi(info).start, read_clpi(info).end
+    (fx / "uhd.clpi").write_bytes(information(str(path), video=VideoStream(0x24, 1, 2), codes=(8, 7)))
+
+    # the clip information read back, whole and damaged
+    def read(d):
+        return Case(["readclpi", "x.clpi"], {"x.clpi": d})
+    yield "readclpi", read(info)
+    yield "readclpi, 2160 lines", read((fx / "uhd.clpi").read_bytes())
+    yield "readclpi, no file", Case(["readclpi", "x.clpi"])
+    for n in (0, 3, 39, 41, 100, 190, len(info) // 2, len(info) - 7, len(info) - 5):
+        yield f"readclpi, {n} bytes", read(info[:n])
+    parts = [int.from_bytes(info[i:i + 4], "big") for i in (8, 12, 16)]
+    for at in (0, 4, 8, 11, 12, 16, 19, 43, 48, 59, 189, *(p + i for p in parts for i in range(16))):
+        for change in (0x01, 0xFF):
+            yield f"readclpi, byte {at} ^ {change:#04x}", read(info[:at] + bytes([info[at] ^ change]) + info[at + 1:])
+    ep = parts[2]
+    for at in range(ep + 16, min(ep + 80, len(info)), 5):
+        yield f"readclpi, byte {at} of the map", read(info[:at] + bytes([info[at] ^ 0x55]) + info[at + 1:])
+
+    def cut(first, to, d=None, i=None, out="cut.m2ts", files=None):
+        return Case(["cutclip", "r.m2ts", "r.clpi", str(first), str(to), out],
+                    {"r.m2ts": path if d is None else d, "r.clpi": i or info, **(files or {})})
+    yield "cutclip, all of it", cut(start, end)
+    yield "cutclip, the start", cut(start, k[1])
+    yield "cutclip, the end", cut(k[6] + 5, end)
+    for first, to in ((k[3], k[4]), (k[3] - 1, k[4]), (k[3] + 5000, k[4] + 9000), (k[1], k[2] + 1), (k[5], k[5] + 1)):
+        yield f"cutclip, {first} to {to}", cut(first, to)
+    yield "cutclip, a clip that does not fill its last unit", cut(
+        start, end, data[:-192 * 40], information(str(cut_file(fx, data[:-192 * 40]))))
+    for first, to in ((start - 1, k[2]), (start, end + 1), (k[2], k[2]), (k[3], k[2]), (-5, k[2])):
+        yield f"cutclip, not within: {first} to {to}", cut(first, to)
+    yield "cutclip, a file cut off", cut(k[2], k[3], data[:-192])
+    yield "cutclip, no clip", Case(["cutclip", "r.m2ts", "r.clpi", "1", "2", "o"], {"r.clpi": info})
+    yield "cutclip, over a file", cut(k[2], k[3], out="r.clpi")
+    yield "cutclip, into no folder", cut(k[2], k[3], out="no/cut.m2ts")
+    yield "cutclip, no clip information", cut(k[2], k[3], i=b"MPLS0200" + bytes(80))
+    table = parts[1] + 10
+    for pid in (0, 1, 0x0F, 0x10, 0x101, 0x1011, 0x1FFE, 0x1FFF, 0xFFFF):
+        for first, to in ((k[3], k[4]), (start, k[1])):
+            yield f"cutclip, the map table at PID {pid:#06x}, from {first}", cut(
+                first, to, i=info[:table] + pid.to_bytes(2, "big") + info[table + 2:])
+    at = 192 * (spn[3] + 40)
+    for i, byte, what in ((4, 0, "lost sync"), (7, 0xD0, "scrambled")):
+        yield f"cutclip, {what}", cut(k[3], k[4], data[:at + i] + bytes([byte]) + data[at + i + 1:])
+    for n in (3, 4):
+        at = 192 * spn[n] + 5
+        yield f"cutclip, no picture at key frame {n}", cut(k[3], k[4], data[:at] + b"\x10" + data[at + 1:])
+    bare = b"".join(data[i:i + 192] for i in range(0, len(data), 192) if data[i + 5:i + 7] != b"\x40\0")
+    yield "cutclip, no tables", cut(k[3], k[4], bare, information(str(cut_file(fx, bare))))
+    for argv in ([], ["a"], ["a", "b", "1", "2"], ["a", "b", "x", "2", "o"], ["a", "b", "1", "2", "o", "p"], ["-h"]):
+        yield f"argv cutclip {' '.join(argv)}", Case(["cutclip", *argv], status_only=True)
+
+    # titles of ready clips
+    streams = [[s.pid, s.attributes.hex()] for s in read_clpi(info).streams]
+    tracks = {"audio": [{"coding": AC3}, {"coding": LPCM, "default": True}], "subtitles": [{"forced": True}]}
+    files = {"r.m2ts": path, "r.clpi": info, "b.m2ts": clip(gops=2), "m.m2ts": clip(gops=1, start=4500)}
+
+    def R(first=start, to=end, **kw):
+        return {"clip": "r.m2ts", "clpi": "r.clpi", "streams": streams, "first": first, "end": to, **kw}
+
+    def ready(*pieces, tid="1", **kw):
+        return {"id": tid, "ready": list(pieces), **tracks, **kw}
+
+    def disc(titles, *argv, more_files=None, **spec):
+        return Case(["program", "p.json", "out", *argv],
+                    {**files, **(more_files or {}), "p.json": json.dumps({"titles": titles, **spec}).encode()})
+    plain = T("2", "b.m2ts", audio=[{"coding": AC3}])
+    yield "ready, a clip", disc([ready(R())])
+    yield "ready, a clip moved", disc([ready(R(start, k[2]), R(k[4]))], "--move")
+    three = ready(R(start, k[2]), R(k[3] + 9, k[4], connection=5), R(k[5], end, connection=6),
+                  chapters=[0, 0.3, 0.5, 1.1, 1.5, 2, 99], tail="b.m2ts", tail_audio=[{"coding": AC3}, {"coding": LPCM}],
+                  prohibit=["next"])
+    menu = {"id": "m", "clip": "m.m2ts", "buttons": [B("a", "title:1"), B("b", "chapter:1:3"), B("c", "playlist:p")]}
+    yield "ready, three pieces, a menu and playlists", disc(
+        [three, plain], menus=[menu], first_play="menu:m",
+        playlists=[{"id": "p", "items": [{"title": "1", "first": 2, "last": 3}, {"title": "2"}, {"title": "1", "first": 3,
+                                                                                                 "last": 3}]},
+                   {"id": "q", "items": [{"title": "1", "first": 1, "last": 2}, {"title": "1", "first": 4}],
+                    "order": "shuffle"}])
+    for order in (0, 1):
+        titles = [plain, three, ready(R(k[1], k[3]), tid="3")]
+        yield f"ready, after a title ({order})", disc(titles[::-1] if order else titles, "--move")
+    yield "ready, another copy of the clip", disc([ready(R(start, k[2]), R(k[2], k[4], clip="r2.m2ts"))],
+                                                 more_files={"r2.m2ts": path})
+    fra = streams[2][1][:4] + b"fra".hex()
+    yield "ready, streams in another order and language", disc(
+        [{**ready(R(streams=[[0x1101, fra], streams[0], streams[1]])), "subtitles": []}])
+    yield "ready, chapters where a piece starts", disc([ready(R(start, k[2]), R(k[2]), chapters=[0, 1.05, 1.07, 1.06])])
+    for name, pieces in (("one piece", [R(start, k[4] + 9)]), ("a part after another", [R(start, k[2]), R(k[2], k[5])]),
+                         ("a part without a key frame", [R(start, k[2]), R(k[2] + 5, k[3] - 5)]), ("all of it", [R()])):
+        yield f"ready, chapters past the end, {name}", disc([ready(*pieces, chapters=[0, 0.5, 600, 1e6])])
+    # its tail: as the last clip, or as the title says
+    dark = {"tail": "b.m2ts", "tail_audio": [{"coding": AC3}, {"coding": LPCM}], "end": None}
+    for name, more in (("as the clip", {}), ("at another rate", {"fps": [24000, 1001]}), ("at the clip's", {"fps": [30000, 1001]}),
+                       ("of 720 lines", {"video": "720"}), ("of 1080 progressive lines", {"video": "1080p"}),
+                       ("at a rate of none", {"fps": [60, 1]})):
+        yield f"ready, a tail {name}", disc([ready(R(), **dark, **more), ready(R(), tid="2", **dark)])
+    yield "ready, a rate that is none", disc([ready(R(streams=[[0x1011, "1b45000000"], *streams[1:]]), **dark)],
+                                             menus=[{"id": "m", "clip": "b.m2ts", "buttons": []}])
+    fast = R(streams=[[0x1011, "1b67000000"], *streams[1:]])
+    yield "ready, a tail at 59.94 of 1080 lines", disc([ready(R(), fast, **dark)])
+    main = {"id": "m", "clip": "b.m2ts", "buttons": [{"id": "a", "action": "title:1", "transition": "t"}]}
+    for name, menu, more in (("none", main, {}), ("the Program's", main, {"fps": [30000, 1001]}),
+                             ("its own", {**main, "fps": [25, 1]}, {}), ("its own, but none for the transition", {
+                                 **main, "fps": [25, 1]}, {"transitions": {"t": "b.m2ts"}}),
+                             ("one that is none", {**main, "fps": [60000, 1001]}, {}),
+                             ("a Program's that is none", main, {"fps": [50, 1]})):
+        for first, title in (("a ready clip", ready(fast)), ("a title", {"id": "1", "clip": "b.m2ts", "video": "1080p",
+                                                                         "fps": [60000, 1001]})):
+            menus = [menu] if "transitions" in more else [{**menu, "buttons": [{"id": "a", "action": "title:1"}]}]
+            yield f"program, a menu after {first} at 59.94, a rate: {name}", disc([title], "--move", menus=menus, **more)
+    yield "ready, 2160 lines", disc([ready(R(clpi="u.clpi", streams=[[0x1011, "2487120000"], *streams[1:]]))],
+                                    video="2160", more_files={"u.clpi": fx / "uhd.clpi"})
+    for name, t, spec in (
+            ("a clip as well", ready(R(), clip="b.m2ts"), {}), ("angles", ready(R(), angles=["r.m2ts"]), {}),
+            ("a pop-up menu", ready(R(), popup=True), {}), ("held", ready(R(), hold=True), {}),
+            ("a connection", ready(R(connection=5)), {}), ("a connection of 3", ready(R(), R(connection=3)), {}),
+            ("no time", ready(R(k[1], k[1])), {}), ("a time before 0", ready(R(-1)), {}),
+            ("a time of 33 bits", ready(R(to=2**32)), {}), ("not in the clip", ready(R(), R(start - 1)), {}),
+            ("no streams", ready(R(streams=[])), {}), ("no video", ready(R(streams=streams[1:])), {}),
+            ("a stream twice", ready(R(streams=[*streams, streams[1]])), {}),
+            ("a short stream", ready(R(streams=[*streams[:3], [0x1200, "90656e67"]])), {}),
+            ("an empty stream", ready(R(streams=[*streams, [0x1201, ""]])), {}),
+            ("buttons", ready(R(streams=[*streams, [0x1400, "91656e6700"]])), {}),
+            ("a stream at a wrong PID", ready(R(streams=[*streams[:3], [0x1300, "90656e6700"]])), {}),
+            ("a stream that is not there", ready(R(streams=[*streams[:3], [0x1201, "90656e6700"]])), {}),
+            ("another coding", ready(R(streams=[streams[0], [0x1100, "8331656e67"], *streams[2:]])), {}),
+            ("fewer sound tracks", ready(R(), R(streams=[*streams[:2], streams[3]])), {}),
+            ("more subtitles", ready(R(), subtitles=[]), {}), ("HEVC", ready(R()), {"video": "2160", "fps": [24, 1]}),
+            ("a missing clip", ready(R(clip="none.m2ts")), {}), ("a missing clpi", ready(R(clpi="none.clpi")), {}),
+            ("no clip information", ready(R(clpi="b.m2ts")), {}), ("another clip", ready(R(clip="b.m2ts")), {}),
+            ("a chapter that is not there", ready(R(), chapters=[0], end="chapter:1:2"), {})):
+        yield f"ready, {name}", disc([t], **spec)
+    hevc = clip(gops=1, pmt=pmt_packets(pmt_section([(0x24, 0x1011, b"")])))
+    (fx / "h.m2ts").write_bytes(hevc)
+    fill_last_unit(str(fx / "h.m2ts"))
+    for colours in ("12", "01", "02", "42", "21"):
+        made = information(str(fx / "h.m2ts"), audio=(), pg=(), codes=(8, 7),
+                           video=VideoStream(0x24, int(colours[0]), int(colours[1]))).replace(b"HDMV0200", b"HDMV0300")
+        have = read_clpi(made)
+        title = {"id": "1", "ready": [{"clip": "h.m2ts", "clpi": "h.clpi", "first": have.start, "end": have.end,
+                                       "streams": [[0x1011, f"2487{colours}0000"]]}], "tail": "t.m2ts"}
+        for more in ({}, {"dynamic_range": "sdr"}, {"dynamic_range": "hdr10"}, {"color_space": "bt2020"},
+                     {"color_space": "bt709"}, {"fps": [24, 1]}, {"video": "2160"}):
+            yield f"ready, 2160 lines, colours {colours} and a tail {more}", disc(
+                [{**title, **more}], video="2160", more_files={"h.m2ts": fx / "h.m2ts", "h.clpi": made, "t.m2ts": hevc})
+    yield "ready, 2160 lines on a disc of 1080", disc([ready(R(clpi="u.clpi"))], more_files={"u.clpi": fx / "uhd.clpi"})
+    short = data[:-192]
+    counted = info[:56] + (len(short) // 192).to_bytes(4, "big") + info[60:]
+    yield "ready, a last unit that is not whole", disc([ready(R())], more_files={"r.m2ts": short, "r.clpi": counted})
+    for n in (0, 4, 7):
+        at = 192 * spn[n] + 4
+        yield f"ready, key frame {n} is none", disc([ready(R(), chapters=[0, 0.5 * n + 0.07])], more_files={
+            "r.m2ts": data[:at] + b"\0" + data[at + 1:]})
+
+    # subtitles moved
+    pic = (bytes([1, 2] * 50), 10, 10, 100, 200)
+    pal = pgs.picture_palette([(255, 0, 0, 255), (0, 255, 0, 128)])
+    track = fx / "s.sup"
+    pgs.write_sup(str(track), [(1.0, 2.0, pic, pal), (3.0, 4.5, pic, pal), (5.0, 6.0, pic, pal)], (1920, 1080), forced=True)
+    sup = track.read_bytes()
+
+    def moved(by, d=sup):
+        return Case(["shiftsup", "s.sup", str(by), "o.sup"], {"s.sup": d})
+    for by in (0, 1, 90000, 2**32 - 540001, 2**32 - 540000, 2**32 - 1, -1, -89999, -90000, -90001, -135000, -180000,
+               -200000, -270000, -300000, -540000, -540001, -2**40):
+        yield f"shiftsup, {by}", moved(by)
+    # as a clip has them: decoding times, and an acquisition point after a normal set
+    timed = bytearray(sup[60:])
+    i = timed.index(b"PG") if timed[:2] != b"PG" else 0
+    timed, n = timed[i:], 0
+    pos = 0
+    while pos < len(timed):
+        timed[pos + 6:pos + 10] = (int.from_bytes(timed[pos + 2:pos + 6], "big") - 900).to_bytes(4, "big")
+        if timed[pos + 10] == pgs.PCS:
+            timed[pos + 13 + 7] = (0x80, 0x00, 0x40)[n % 3]
+            n += 1
+        pos += 13 + int.from_bytes(timed[pos + 11:pos + 13], "big")
+    for by in (0, 500, -90500, -180001, -280000, -500000, 2**32 - 540000):
+        yield f"shiftsup, with decoding times, {by}", moved(by, bytes(timed))
+    for n in (0, 1, 2, 12, 13, 20, 24, 40, 60, len(sup) - 1):
+        yield f"shiftsup, {n} bytes", moved(5, sup[:n])
+    for at in (0, 10, 12, 60, 70):
+        yield f"shiftsup, byte {at} changed", moved(5, sup[:at] + bytes([sup[at] ^ 0x91]) + sup[at + 1:])
+    for argv in ([], ["a", "1"], ["a", "x", "b"], ["a", "1", "b", "c"], ["-h"]):
+        yield f"argv shiftsup {' '.join(argv)}", Case(["shiftsup", *argv], status_only=True)
+
+
+def cut_file(fx, data):
+    path = fx / "x.m2ts"
+    path.write_bytes(data)
+    return path
+
+
+@unittest.skipUnless(CARGO, "needs cargo")
+class TestReadyClips(Parity):
+    def test_cases(self):
+        with tempfile.TemporaryDirectory(prefix="bdmvkit-parity-ready-") as tmp:
+            n = self.run_cases(ready_cases(Path(tmp)))
+        self.assertGreater(n, 250)
+
+
 # -- clips encoded by bdmvkit (ffmpeg with libx264) -----------------------------------------
 
 def x264():
@@ -1429,7 +1727,8 @@ def tool_cases(fx):
 
     # a disc description of the wrong JSON types: the same BdmvError
     bad = [[], "x", None, 1, {"first_play": 3}, {"titles": {}}, {"titles": None}, {"playlists": "a"},
-           {"menus": 1}, {"titles": ["p24.m2ts"]}]
+           {"menus": 1}, {"titles": ["p24.m2ts"]}, {"video": "2160", "titles": [t24]},
+           {"video": 2160, "titles": [t24]}]
     for t in ({"clip": None}, {"clip": ""}, {"clip": 5}, {"fps": None}, {"fps": [24000, 1001]}, {"fps": True},
               {"chapters": "0"}, {"chapters": [0, "1"]}, {"chapters": [True]}, {"chapters": None},
               {"audio": "ac3"}, {"audio": ["ac3"]}, {"audio": [[5, 2, "en"]]}, {"audio": [["ac3", 2]]},
@@ -1455,6 +1754,17 @@ def tool_cases(fx):
               {"activated": 1}, {"normal": []}, {"action": 1}, {"nav": []}, {"nav": {"up": 1}}, {"audio": 1.0},
               {"subtitle": "1"}, {"override": 1}, {"x": "160", "auto": "yes"}):
         bad.append({"titles": [t24], "menus": [{**main, "buttons": [b if isinstance(b, list) else {**btn, **b}]}]})
+    # what only a program can have, and the values that say what is built anyway
+    for key, values in (("video", ("1080p", "720", "2160", "1080", 1080, 1080.0, 720, None, "", True)),
+                        ("ts_rate", (3_500_000, 0, None)), ("dynamic_range", ("hdr10", "sdr", 1, None)),
+                        ("color_space", ("bt2020", "bt709")), ("ready", ([{}], [])), ("tail", ("a.m2ts", None)),
+                        ("tail_audio", ([["ac3", 2, "en"]], [])), ("hold", (True, False)), ("transitions", ({"a": "b"}, {}))):
+        bad += [{"titles": [{**t24, key: v}]} for v in values]
+        if key in ("video", "transitions"):
+            bad += [{"titles": [t24], key: v} for v in values]
+    bad += [{"titles": [t24], "menus": [{**main, "dynamic_range": v}]} for v in ("hdr10", "sdr")]
+    bad += [{"titles": [t24], "menus": [{**main, "buttons": [{**btn, "transition": v}]}]} for v in ("t", None, "")]
+    bad.append({"titles": [{**t24, "popup": {"buttons": [{**btn, "transition": "t"}]}}]})
     for k, spec in enumerate(bad):
         yield f"build, strange JSON {k}: {json.dumps(spec)[:60]}", build(spec)
 
@@ -1477,6 +1787,19 @@ def tool_cases(fx):
     yield "disc, a refusal before anything moves", disc({"titles": [t24, {**forced, "forced_subtitle": 3}]},
                                                        "--move")
     yield "disc, a missing clip moved", disc({"titles": [{"clip": "nothing.m2ts"}]}, "--move")
+    # written into the folder its clips are in
+    inside = [f"out/BDMV/STREAM/{k:05d}.m2ts" for k in range(1, 4)]
+    for name, spec in (
+            ("a title's", {"titles": [t24, {**t24, "clip": inside[0]}]}),
+            ("a menu made over a title's", {"titles": [{**t24, "clip": inside[1]}], "menus": [main]}),
+            ("a pop-up menu made over a title's", {"titles": [{**t24, "popup": {"buttons": [btn]}},
+                                                              {**t24, "clip": inside[0]}]}),
+            ("a title over an angle", {"titles": [{**t24, "angles": [inside[0]]}]}),
+            ("a menu's background", {"titles": [t24, t24], "menus": [{**main, "background": inside[2]}]}),
+            ("one left where it is", {"titles": [{**t24, "clip": inside[0]}, t24]})):
+        case = disc(spec, "--fast")
+        case.files.update({path_: clips["p24.m2ts"] for path_ in inside})
+        yield f"disc, over its own clips: {name}", case
     # multi-angle titles (each angle a clip of the title's length and tracks)
     angles = {"clip": "p24.m2ts", "chapters": [0, 1, 2], "angles": ["p24.m2ts", "p24.m2ts"]}
     yield "build, a title with angles", build({"titles": [angles, {"clip": "two.m2ts", "audio": [

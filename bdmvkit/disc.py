@@ -39,7 +39,7 @@ from .errors import BdmvError
 from .formats import AUDIO_PID, CODECS, FORMATS, HEIGHT, PG_PID, WIDTH, lang3, rate_code
 from .m2ts import stream_pids
 from .program import parse_action
-from .nav import DIRS, Navigation, _write, chapter_marks, write_program  # noqa: F401
+from .nav import DIRS, Navigation, _write, chapter_marks, check_overwritten, write_program  # noqa: F401
 
 
 @dataclasses.dataclass
@@ -243,7 +243,9 @@ class Disc:
         """Write the BDMV folder into `out_dir` (copying the clips into
         BDMV/STREAM, or moving them with `move`; menu clips are encoded,
         quickly with `fast`). Returns {"titles", "menus", "playlists",
-        "chapters"}."""
+        "chapters"}. `out_dir` is another folder than that of a disc the
+        clips are on: a clip that would be written over one still to be read
+        is refused, before anything is written."""
         if not self.titles:
             raise BdmvError("a disc needs at least one title")
         self.program(play_all).check()   # (before any file is read)
@@ -251,6 +253,7 @@ class Disc:
         for n, t in enumerate(self.titles, 1):
             _check_streams(n, t)
         nav = Navigation(prog)
+        self._check_overwritten(out_dir)
         os.makedirs(os.path.join(out_dir, "BDMV", "STREAM"), exist_ok=True)
         for k, (m, pm) in enumerate(zip(self.menus, prog.menus), len(self.titles) + 1):
             pm.clip = os.path.join(out_dir, "BDMV", "STREAM", f"{k:05d}.m2ts")
@@ -262,6 +265,20 @@ class Disc:
         out = write_program(prog, out_dir, move=move)
         return {"titles": len(self.titles), "menus": len(self.menus),
                 "playlists": out["playlists"], "chapters": out["chapters"]}
+
+    def _check_overwritten(self, out_dir):
+        """nav.check_overwritten for all that write does: the menus' clips
+        and those with a pop-up menu are made in `out_dir` before
+        write_program puts the others there."""
+        plan = []
+        for k, m in enumerate(self.menus, len(self.titles) + 1):
+            plan += [("", k), (m.background, None)] + ([(m.music, None)] if m.music else [])
+        for n in sorted(self.popups):
+            plan += [("", n), (self.titles[n - 1].clip, None)]
+        plan += [(t.clip, n) for n, t in enumerate(self.titles, 1) if n not in self.popups]
+        angles = [a for t in self.titles for a in t.angles]
+        check_overwritten(plan + list(zip(angles, range(len(self.titles) + len(self.menus) + 1, 1 << 30))),
+                          out_dir)
 
     def _encode_menu(self, m, pm, nav, fast):
         """Menu `m`'s clip (pm.clip): its buttons' pictures read, the IG
@@ -354,10 +371,19 @@ def _kind(v):
     return "a list" if isinstance(v, list) else "an object"
 
 
+# what a program.Program can say and a disc description cannot: key -> the
+# values that ask for nothing else than what is built
+_PROGRAM_ONLY = {"Program": {"video": ("1080", 1080), "transitions": ()},
+                 "Title": {"video": ("1080", 1080), "ts_rate": (), "dynamic_range": ("sdr",),
+                           "color_space": ("bt709",), "ready": (), "tail": (), "tail_audio": (), "hold": ()},
+                 "Menu": {"dynamic_range": ("sdr",)}, "Button": {"transition": ()}}
+
+
 def _check(spec):
     """The JSON types of a disc description, before anything is made: a
     BdmvError names the first value of the wrong type (a missing key that
-    is needed is still a KeyError). Flags ("play_all", "auto", "still") are
+    is needed is still a KeyError), or a key that only a Program can have,
+    which would do nothing. Flags ("play_all", "auto", "still") are
     read as true or false whatever they are."""
     def fail(where, what, v):
         kind = _kind(v)
@@ -458,14 +484,30 @@ def _check(spec):
             if elem:
                 each(w, o[key], *elem)
 
+    def program_only(where, o, kind):
+        for key, same in _PROGRAM_ONLY[kind].items():
+            if o.get(key) and o[key] not in same:
+                raise BdmvError(f"the disc description: {where + '.' if where else ''}{key} cannot be set in it; write "
+                                f"such a disc with bdmvkit.nav.write_program (program.{kind}.{key})")
+
+    def button(where, b):
+        check(where, b, BUTTON)
+        program_only(where, b, "Button")
+
     def buttons(where, o):
-        each(where, o, lambda w, b: check(w, b, BUTTON), None)
+        each(where, o, button, None)
 
     if not is_object(spec):
         raise BdmvError(f"the disc description must be an object, not {_kind(spec)}")
     check("", spec, TOP)
+    if spec.get("video") in ("2160", 2160):
+        raise BdmvError('the disc description: a disc of 2160 lines cannot be built from it, as bdmvkit\'s own '
+                        'encoder makes H.264 alone. Encode HEVC clips and write them with '
+                        'bdmvkit.nav.write_program (Program.video "2160")')
+    program_only("", spec, "Program")
     for n, t in enumerate(spec.get("titles", [])):
         check(f"titles[{n}]", t, TITLE)
+        program_only(f"titles[{n}]", t, "Title")
         if t.get("popup"):
             check(f"titles[{n}].popup", t["popup"], POPUP)
             buttons(f"titles[{n}].popup.buttons", t["popup"].get("buttons", []))
@@ -473,6 +515,7 @@ def _check(spec):
         check(f"playlists[{n}]", p, PLAYLIST)
     for n, m in enumerate(spec.get("menus", [])):
         check(f"menus[{n}]", m, MENU)
+        program_only(f"menus[{n}]", m, "Menu")
         buttons(f"menus[{n}].buttons", m.get("buttons", []))
 
 
