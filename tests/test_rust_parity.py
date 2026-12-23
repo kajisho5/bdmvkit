@@ -1754,6 +1754,17 @@ def tool_cases(fx):
               {"activated": 1}, {"normal": []}, {"action": 1}, {"nav": []}, {"nav": {"up": 1}}, {"audio": 1.0},
               {"subtitle": "1"}, {"override": 1}, {"x": "160", "auto": "yes"}):
         bad.append({"titles": [t24], "menus": [{**main, "buttons": [b if isinstance(b, list) else {**btn, **b}]}]})
+    # what only a program can have, and the values that say what is built anyway
+    for key, values in (("video", ("1080p", "720", "2160", "1080", 1080, 1080.0, 720, None, "", True)),
+                        ("ts_rate", (3_500_000, 0, None)), ("dynamic_range", ("hdr10", "sdr", 1, None)),
+                        ("color_space", ("bt2020", "bt709")), ("ready", ([{}], [])), ("tail", ("a.m2ts", None)),
+                        ("tail_audio", ([["ac3", 2, "en"]], [])), ("hold", (True, False)), ("transitions", ({"a": "b"}, {}))):
+        bad += [{"titles": [{**t24, key: v}]} for v in values]
+        if key in ("video", "transitions"):
+            bad += [{"titles": [t24], key: v} for v in values]
+    bad += [{"titles": [t24], "menus": [{**main, "dynamic_range": v}]} for v in ("hdr10", "sdr")]
+    bad += [{"titles": [t24], "menus": [{**main, "buttons": [{**btn, "transition": v}]}]} for v in ("t", None, "")]
+    bad.append({"titles": [{**t24, "popup": {"buttons": [{**btn, "transition": "t"}]}}]})
     for k, spec in enumerate(bad):
         yield f"build, strange JSON {k}: {json.dumps(spec)[:60]}", build(spec)
 

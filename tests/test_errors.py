@@ -260,6 +260,31 @@ class DiscDescription(unittest.TestCase):
             with self.subTest(spec=spec):
                 self.refused(spec, message)
 
+    def test_what_only_a_program_can_have(self):
+        # (it was built as if the key were not there)
+        btn = {"id": "a", "x": 0, "y": 0, "selected": "a.png"}
+        menu = {"id": "m", "background": "m.png", "buttons": [btn]}
+        t = {"clip": "a.m2ts"}
+        for key, value in (("video", "1080p"), ("video", 720), ("ts_rate", 3_500_000), ("dynamic_range", "hdr10"),
+                           ("color_space", "bt2020"), ("ready", [{}]), ("tail", "b.m2ts"), ("tail_audio", [["ac3", 2, "en"]]),
+                           ("hold", True)):
+            self.refused({"titles": [t, {**t, key: value}]},
+                         f"the disc description: titles[1].{key} cannot be set in it; write such a disc with "
+                         f"bdmvkit.nav.write_program (program.Title.{key})")
+        for spec, where, what in (
+                ({"video": "720"}, "video", "Program.video"), ({"transitions": {"t": "t.m2ts"}}, "transitions",
+                                                               "Program.transitions"),
+                ({"menus": [{**menu, "dynamic_range": "hdr10"}]}, "menus[0].dynamic_range", "Menu.dynamic_range"),
+                ({"menus": [{**menu, "buttons": [{**btn, "transition": "t"}]}]}, "menus[0].buttons[0].transition",
+                 "Button.transition"),
+                ({"titles": [{**t, "popup": {"buttons": [{**btn, "transition": "t"}]}}]},
+                 "titles[0].popup.buttons[0].transition", "Button.transition")):
+            self.refused({"titles": [t], **spec}, f"the disc description: {where} cannot be set in it; write such a disc "
+                         f"with bdmvkit.nav.write_program (program.{what})")
+        # what asks for nothing else than what is built is no error
+        from_description({"titles": [{**t, "video": "1080", "ts_rate": None, "dynamic_range": "sdr", "hold": False,
+                                      "tail": None}], "video": 1080, "transitions": {}}, "/b")
+
     def test_forced_subtitle(self):
         disc, play_all = from_description({"titles": [{"clip": "a.m2ts", "subtitles": ["en", "ja"],
                                                         "forced_subtitle": 2}], "play_all": 0}, "/b")

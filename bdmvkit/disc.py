@@ -371,10 +371,19 @@ def _kind(v):
     return "a list" if isinstance(v, list) else "an object"
 
 
+# what a program.Program can say and a disc description cannot: key -> the
+# values that ask for nothing else than what is built
+_PROGRAM_ONLY = {"Program": {"video": ("1080", 1080), "transitions": ()},
+                 "Title": {"video": ("1080", 1080), "ts_rate": (), "dynamic_range": ("sdr",),
+                           "color_space": ("bt709",), "ready": (), "tail": (), "tail_audio": (), "hold": ()},
+                 "Menu": {"dynamic_range": ("sdr",)}, "Button": {"transition": ()}}
+
+
 def _check(spec):
     """The JSON types of a disc description, before anything is made: a
     BdmvError names the first value of the wrong type (a missing key that
-    is needed is still a KeyError). Flags ("play_all", "auto", "still") are
+    is needed is still a KeyError), or a key that only a Program can have,
+    which would do nothing. Flags ("play_all", "auto", "still") are
     read as true or false whatever they are."""
     def fail(where, what, v):
         kind = _kind(v)
@@ -475,8 +484,18 @@ def _check(spec):
             if elem:
                 each(w, o[key], *elem)
 
+    def program_only(where, o, kind):
+        for key, same in _PROGRAM_ONLY[kind].items():
+            if o.get(key) and o[key] not in same:
+                raise BdmvError(f"the disc description: {where + '.' if where else ''}{key} cannot be set in it; write "
+                                f"such a disc with bdmvkit.nav.write_program (program.{kind}.{key})")
+
+    def button(where, b):
+        check(where, b, BUTTON)
+        program_only(where, b, "Button")
+
     def buttons(where, o):
-        each(where, o, lambda w, b: check(w, b, BUTTON), None)
+        each(where, o, button, None)
 
     if not is_object(spec):
         raise BdmvError(f"the disc description must be an object, not {_kind(spec)}")
@@ -485,8 +504,10 @@ def _check(spec):
         raise BdmvError('the disc description: a disc of 2160 lines cannot be built from it, as bdmvkit\'s own '
                         'encoder makes H.264 alone. Encode HEVC clips and write them with '
                         'bdmvkit.nav.write_program (Program.video "2160")')
+    program_only("", spec, "Program")
     for n, t in enumerate(spec.get("titles", [])):
         check(f"titles[{n}]", t, TITLE)
+        program_only(f"titles[{n}]", t, "Title")
         if t.get("popup"):
             check(f"titles[{n}].popup", t["popup"], POPUP)
             buttons(f"titles[{n}].popup.buttons", t["popup"].get("buttons", []))
@@ -494,6 +515,7 @@ def _check(spec):
         check(f"playlists[{n}]", p, PLAYLIST)
     for n, m in enumerate(spec.get("menus", [])):
         check(f"menus[{n}]", m, MENU)
+        program_only(f"menus[{n}]", m, "Menu")
         buttons(f"menus[{n}].buttons", m.get("buttons", []))
 
 
