@@ -104,15 +104,17 @@ def angle_block(angles):
 
 def mpls(items, marks, uo=0, version=VERSION):
     """A playlist. items: [(clip name, in, out, video_format, frame_rate,
-    audio, pg, ig, still[, uo[, angles[, video[, streams, connection]]]])] played one after the other, times in 45 kHz
-    on each clip's time line, audio [(coding, channels, lang3, rate)], pg [lang3]
-    (subtitles), ig: the clip carries menu buttons, still: 2 holds the
-    last picture (a still menu), (1, s) holds it for s seconds, uo: the
-    item's UO mask, angles: the clip names of its angles 2, 3 ... (a
-    multi-angle item: angle_block), video: the clip's formats.VideoStream,
-    streams: the StreamEntry of a clip used as it is, instead of all that the
-    codes, audio, pg and ig say, connection: its connection_condition; marks: chapter marks as (item index, time); uo: the
-    whole playlist's UO mask (the remote keys it does not allow)."""
+    audio, pg, ig, still[, uo[, angles[, video[, streams, connection]]]])]
+    played one after the other, times in 45 kHz on each clip's time line,
+    audio [(coding, channels, lang3, rate)], pg [lang3] (subtitles), ig: the
+    clip carries menu buttons, still: 2 holds the last picture (a still
+    menu), (1, s) holds it for s seconds, uo: the item's UO mask, angles: the
+    clip names of its angles 2, 3 ... (a multi-angle item: angle_block),
+    video: the clip's formats.VideoStream, streams: the StreamEntry of a clip
+    used as it is, instead of all that the codes, audio, pg and ig say,
+    connection: its connection_condition; marks: chapter marks as (item
+    index, time); uo: the whole playlist's UO mask (the remote keys it does
+    not allow); version: of the disc's files."""
     # (the last 16 bits: 0x0800 is sdr_conversion_notification_flag by
     # bluray.h's name; no public description says when it is set, so it stays 0)
     app = _u32(14) + bytes([0, 1]) + _u16(0) + uo.to_bytes(8, "big") + _u16(0)

@@ -107,8 +107,9 @@ def fill_last_unit(path, ts_rate=TS_RATE):
     place, and return how many it took. A clip on a disc is a whole number
     of aligned units (32 source packets, 6144 bytes: three sectors), and a
     player reads it by the unit; ffmpeg stops at the last packet, wherever
-    that is. `ts_rate`: the clip's transport rate, bytes/s. (Written at the place the file ended, not appended: two writers
-    of one file, a hard link in two builds, leave the same bytes.)"""
+    that is. `ts_rate`: the clip's transport rate, bytes/s. (Written at the
+    place the file ended, not appended: two writers of one file, a hard link
+    in two builds, leave the same bytes.)"""
     size = os.path.getsize(path)
     n = 0 if size % 192 else missing_packets(size // 192)
     if n:

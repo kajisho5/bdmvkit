@@ -13,9 +13,14 @@ MAX_VIDEO_BPS = 40_000_000     # primary video limit
 VBV_BUFFER = 30_000_000        # coded picture buffer at level 4.1
 TS_RATE = 48_000_000 // 8      # ts_recording_rate: the 48 Mbit/s maximum, in bytes/s
 # A disc of 2160 lines, unless a title says its own (program.Title.ts_rate):
-# 63.45 Mbit/s, under the 64 that a drive reading 72 Mbit/s of disc data
-# delivers. (64 itself is not used: at this rate a 188-byte packet takes 640
-# whole ticks of the 27 MHz clock)
+# 63.45 Mbit/s. 72 Mbit/s of disc data is the lowest rate the Blu-ray Disc
+# Association names for an Ultra HD Blu-ray of 50 GB (White Paper Blu-ray
+# Disc Format, General, 4th edition, 2015, 1.4.3: "72 Mbps (Low TR option)")
+# and the highest for a BD-RE of 25 and 50 GB (White Paper 1.A, Physical
+# Format Specifications for BD-RE, 5th edition, 2018, 3.2). No public
+# description says how much of it a transport stream may take: bdmvkit keeps
+# a ninth of it free, a margin of its own, which leaves 64. (64 itself is not
+# used: at 63.45 a 188-byte packet takes 640 whole ticks of the 27 MHz clock)
 TS_RATE_2160 = 63_450_000 // 8
 UNIT_PACKETS = 32              # an aligned unit: 32 source packets of 192 bytes (three sectors)
 NULL_PID = 0x1FFF
@@ -56,15 +61,24 @@ FORMATS_720 = {
 }
 # 1080 lines progressive at every rate, 25 and 29.97 at twice theirs (6 =
 # 1080P in bd_video_format_e): a kind of picture for a title alone, on an
-# AVCHD disc for players of AVCHD Progressive. The BD-ROM format has 1080p at
-# 23.976 and 24 only
+# AVCHD disc for players of AVCHD Progressive (AVCHD 2.0 of 2011: 1080 lines
+# at 50 and 59.94 frames a second, at most 28 Mbit/s, H.264 High Profile at
+# level 4.2: https://en.wikipedia.org/wiki/AVCHD, which also says that this is
+# "not compliant with the current Blu-ray Disc specification"). The BD-ROM
+# format has 1080p at 23.976 and 24 only (Blu-ray Disc Association, White
+# Paper 2.B, Audio Visual Application Format Specifications for BD-ROM, March
+# 2005, 3.3)
 FORMATS_1080P = {
     (24000, 1001): (6, 1),     # 1080p 23.976
     (50, 1): (6, 6),           # 1080p 50
     (60000, 1001): (6, 7),     # 1080p 59.94
 }
-# 2160 lines, an Ultra HD Blu-ray (2160P = 8; 24 = 2). It has no 29.97 or 30:
-# such pictures go on it at twice their rate
+# 2160 lines, an Ultra HD Blu-ray (2160P = 8 in bd_video_format_e; 24 = 2, 25
+# = 3 in bd_video_rate_e). The Blu-ray Disc Association's public paper says
+# "up to 60" frames a second, progressive, and lists no rates (White Paper
+# Blu-ray Disc Format, General, 4th edition, 2015, 1.4.3). Whether 29.97 and 30
+# are among them no public specification says, and what others write differs,
+# so such pictures go on the disc at twice their rate, which is right either way
 FORMATS_2160 = {
     (24000, 1001): (8, 1),     # 2160p 23.976
     (24, 1): (8, 2),           # 2160p 24

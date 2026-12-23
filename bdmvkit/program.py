@@ -85,7 +85,10 @@ class ReadyPiece:
     connection: int = 1          # connection_condition: 1, or 5 or 6 of a seamless join
     # (5 and 6 are for two clips that a disc plays one after the other so and
     # that follow each other here too, neither of them cut in between: what
-    # such clips must fulfil is not checked)
+    # such clips must fulfil is not checked. JP 4228767 B2, [0199], says that
+    # the field tells whether two play items play on without a seam. No public
+    # description found names its numbers, so that these are 5 and 6 rests on
+    # none: hand on the number the clip's own disc has)
 
 
 @dataclasses.dataclass
