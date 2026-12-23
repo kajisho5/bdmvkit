@@ -146,7 +146,10 @@ def cut_clip(clip, clpi, first, end, out, progress=None):
 
     * the last program association and map tables before it are put in front;
     * packets that go on with something begun before the part are left out,
-      and a picture subtitle's until one begins with its composition;
+      and a picture subtitle's until one begins with its composition (so a
+      subtitle that began before that key frame is not in the part, though it
+      would still be on the screen: as when a player jumps to that key frame.
+      To have it, let the part start before the subtitle does);
     * what the end breaks off (a sound frame's PES packet, a subtitle's
       segment) becomes null packets;
     * null packets fill the last aligned unit.

@@ -344,6 +344,16 @@ class TestCutPlays(Files):
         old, new = (decoded(p, "s:0", True) for p in (path, self.path("cut.m2ts")))
         self.assertEqual(new, {t: v for t, v in old.items() if t >= 2 * (start + 45000)})
         self.assertGreaterEqual(len(new), 2)
+        # a subtitle on the screen where the part starts is in it when it
+        # begins after the key frame before that, and not when it began earlier
+        key = max(k for k, _, _ in read_clpi(info).entries if k <= 2 * start + 90000 * 5 // 2) - 2 * start
+        self.assertLess(key, 90000 * 5 // 2)
+        for at, there in ((2.9, True), (3.15, False)):
+            os.remove(self.path("cut.m2ts"))
+            cut = cut_clip(path, info, start + int(45000 * at), start + 45000 * 4, self.path("cut.m2ts"))
+            new = decoded(self.path("cut.m2ts"), "s:0", True)
+            self.assertEqual(new, {t: v for t, v in old.items() if t >= 2 * cut.start}, at)
+            self.assertEqual(min(new) < 2 * start + 90000 * 3, there, at)
 
 
 if __name__ == "__main__":

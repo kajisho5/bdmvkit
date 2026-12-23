@@ -181,7 +181,8 @@ pub type Progress<'a> = &'a mut dyn FnMut(i64, i64) -> Result<()>;
 /// cut.cut_clip: the part of the clip `clip` (.m2ts, with its information
 /// `clpi`) from `first` to `end` (45 kHz on the clip's own time line, which
 /// the new clip keeps) as the clip `out`, a new file. cut.py says what is in
-/// it. Whatever stops it, no `out` is left.
+/// it (a subtitle begun before the key frame the part starts at is not).
+/// Whatever stops it, no `out` is left.
 pub fn cut_clip(clip: &str, clpi: &[u8], first: i64, end: i64, out: &str, progress: Progress) -> Result<Cut> {
     let info = read_clpi(clpi)?;
     check_size(clip, &info)?;
