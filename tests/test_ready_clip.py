@@ -260,7 +260,7 @@ class TestPlayed(Files):
         start, half = tv.start, tv.start + 45000 * 2
         part = cut_clip(self.tv, self.tv_info, half, tv.end, self.path("part.m2ts"))
         v, ac3, lpcm = tv.streams
-        titles = [Title("1", None, chapters=[0, 1.0], audio=[Audio(LPCM)],
+        titles = [Title("1", None, chapters=[0, 1.0], audio=[Audio(LPCM)], end="title:2",
                         ready=[ReadyPiece(self.tv, self.tv_info, [v, lpcm], start, half),
                                ReadyPiece(self.path("part.m2ts"), part.clpi, [v, lpcm], half, tv.end)]),
                   Title("2", None, chapters=[0], audio=[Audio(AC3)], subtitles=[Subtitle(default=True)],
