@@ -18,7 +18,7 @@ only to encode.
 
 日本語の説明は [README.ja.md](README.ja.md) にあります。
 
-**Status: 0.14.** Titles with chapters, sound and subtitle tracks;
+**Status: 1.0.** Titles with chapters, sound and subtitle tracks;
 playlists (in order, at random or shuffled) and play all; menus whose
 buttons start titles, chapters, playlists and other menus, switch sound and
 subtitle tracks, or open a menu on a chosen button; loop counts, end-action
@@ -64,6 +64,15 @@ A release is made by the version: when the version in `pyproject.toml`
 `.github/workflows/release.yml` runs the tests, builds the package, makes
 the GitHub release with its tag and publishes to PyPI (trusted publishing,
 environment `pypi`). Merging the version bump is all it takes.
+
+## Versions
+
+1.0.0 is 0.14.0 with another number: [oncemore](https://github.com/kajisho5/oncemore)
+makes its Blu-rays with it, and the Python package and the Rust crate write the
+same bytes. It covers what this README describes: the functions, the command
+line and `contract/contract.json`. From here on the first number goes up when a
+change breaks a caller of these, or when the same input gives other bytes and no
+fault was the reason.
 
 ## Use
 

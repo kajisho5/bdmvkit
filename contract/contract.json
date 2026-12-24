@@ -1,22 +1,22 @@
 {
   "skill_id": "bdmvkit",
   "id": "bdmvkit",
-  "version": "0.14.0",
+  "version": "1.0.0",
   "contract_version": "1.0",
   "provides": [
     {
       "id": "bluray.encode_clip",
-      "lifecycle": "EXPERIMENTAL",
+      "lifecycle": "STABLE",
       "tool_id": "bdmvkit/encode"
     },
     {
       "id": "bluray.author",
-      "lifecycle": "EXPERIMENTAL",
+      "lifecycle": "STABLE",
       "tool_id": "bdmvkit/build"
     },
     {
       "id": "bluray.plan_disc",
-      "lifecycle": "EXPERIMENTAL",
+      "lifecycle": "STABLE",
       "tool_id": "bdmvkit/plan"
     }
   ],
