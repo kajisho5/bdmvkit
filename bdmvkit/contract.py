@@ -27,9 +27,9 @@ def contract():
         "version": __version__,
         "contract_version": CONTRACT_VERSION,
         "provides": [
-            {"id": "bluray.encode_clip", "lifecycle": "EXPERIMENTAL", "tool_id": "bdmvkit/encode"},
-            {"id": "bluray.author", "lifecycle": "EXPERIMENTAL", "tool_id": "bdmvkit/build"},
-            {"id": "bluray.plan_disc", "lifecycle": "EXPERIMENTAL", "tool_id": "bdmvkit/plan"},
+            {"id": "bluray.encode_clip", "lifecycle": "STABLE", "tool_id": "bdmvkit/encode"},
+            {"id": "bluray.author", "lifecycle": "STABLE", "tool_id": "bdmvkit/build"},
+            {"id": "bluray.plan_disc", "lifecycle": "STABLE", "tool_id": "bdmvkit/plan"},
         ],
         # No Skill dependencies (ffmpeg-skill is not used).
         "dependencies": [],
